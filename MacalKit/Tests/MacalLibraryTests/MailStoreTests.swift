@@ -21,8 +21,8 @@ struct MailStoreTests {
                 try String.fetchOne(db, sql: "PRAGMA journal_mode")
             )
         }
-        #expect(applied == ["v1", "v2", "v3", "v4"])
-        #expect(Set(tables).isSuperset(of: ["folder", "message", "accountTransport", "messageAddress"]))
+        #expect(applied == ["v1", "v2", "v3", "v4", "v5"])
+        #expect(Set(tables).isSuperset(of: ["folder", "message", "accountTransport", "messageAddress", "messageSearch"]))
         #expect(journalMode == "wal")
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "mail.sqlite").path(percentEncoded: false)))
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "bodies").path(percentEncoded: false)))

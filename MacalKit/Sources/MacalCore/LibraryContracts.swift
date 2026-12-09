@@ -24,6 +24,21 @@ public protocol MailLibrary: Sendable {
     /// (case-insensitive), most frequently and recently used first, deduplicated by address.
     /// For recipient autocomplete; the app merges these with Contacts.
     func addressSuggestions(matching query: String, limit: Int) async -> [EmailAddress]
+    /// Cached messages matching `query` (see `SearchQuery` for the syntax) within its scope,
+    /// best match first (bm25 rank, newer first on equal rank), at most `limit`, each message
+    /// once even when it is cached in several folders. Emits the current result first, then
+    /// again whenever it changes. An empty query emits an empty list.
+    func search(_ query: SearchQuery, limit: Int) -> AsyncStream<[MessageSummary]>
+    /// Searches the servers for `query`: UID SEARCH in the scope's folders of every account
+    /// (X-GM-RAW on Gmail; Gmail's All Mail for `.allMail`). Hits that were not cached are
+    /// fetched and cached, so the next local search finds them. Returns the hits that are
+    /// cached now, newest first, at most `limit` per folder searched. Read-only: EXAMINE.
+    func searchServer(_ query: SearchQuery, limit: Int) async throws -> [MessageSummary]
+    /// Cached messages dated `since` or later whose From address is one of `fromAddresses`
+    /// (compared lowercased and trimmed), across all accounts, newest first, at most `limit`.
+    /// Each message once per account even when it is cached in several folders (the Inbox copy
+    /// wins); Trash and Junk are left out. Emits the current result first, then every change.
+    func messages(fromAddresses: Set<String>, since: Date, limit: Int) -> AsyncStream<[MessageSummary]>
 }
 
 public enum AccountSyncState: Sendable, Hashable {

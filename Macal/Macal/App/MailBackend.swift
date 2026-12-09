@@ -11,6 +11,8 @@ struct MailBackend {
     let outbox: any MailOutbox
     /// Sends that went out but whose Sent copy could not be filed.
     let outboxWarnings: MailOutboxWarnings
+    /// Reads and answers invitations; nil without a mail store.
+    let invitations: InvitationService?
     /// Set when the local mail store could not be opened; the app then runs without mail data.
     let startupError: String?
 
@@ -21,13 +23,13 @@ struct MailBackend {
                 library: environment.library, sync: environment.sync,
                 accounts: environment.accounts, credentials: environment.credentials,
                 actions: environment.actions, outbox: environment.outbox,
-                outboxWarnings: environment.outboxWarnings, startupError: nil)
+                outboxWarnings: environment.outboxWarnings, invitations: environment.invitations, startupError: nil)
         } catch {
             let engine = NoMailEngine()
             return MailBackend(
                 library: engine, sync: engine,
                 accounts: FileAccountRepository(), credentials: KeychainCredentialStore(),
-                actions: engine, outbox: engine, outboxWarnings: MailOutboxWarnings(),
+                actions: engine, outbox: engine, outboxWarnings: MailOutboxWarnings(), invitations: nil,
                 startupError: "Macal could not open its mail store: \(error.localizedDescription)")
         }
     }
@@ -46,6 +48,11 @@ nonisolated struct NoMailEngine: MailLibrary, MailSyncEngine, MailActions, MailO
     func content(of message: MessageSummary) async throws -> MessageContent { throw Unavailable() }
     func attachmentData(of message: MessageSummary, index: Int) async throws -> Data { throw Unavailable() }
     func addressSuggestions(matching query: String, limit: Int) async -> [EmailAddress] { [] }
+    func search(_ query: SearchQuery, limit: Int) -> AsyncStream<[MessageSummary]> { Self.single([]) }
+    func searchServer(_ query: SearchQuery, limit: Int) async throws -> [MessageSummary] { throw Unavailable() }
+    func messages(fromAddresses: Set<String>, since: Date, limit: Int) -> AsyncStream<[MessageSummary]> {
+        Self.single([])
+    }
 
     func start() async {}
     func stop() async {}

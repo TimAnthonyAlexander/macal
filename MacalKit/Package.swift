@@ -23,7 +23,8 @@ let package = Package(
         .target(name: "MacalCore"),
 
         // RFC 5322 / MIME parsing into `MessageContent`.
-        .target(name: "MacalMIME", dependencies: ["MacalCore"]),
+        // windowsZones.json: CLDR's Windows → IANA time zone names, for Outlook invitations.
+        .target(name: "MacalMIME", dependencies: ["MacalCore"], resources: [.copy("Resources/windowsZones.json")]),
 
         // IMAP client on swift-nio-imap. MacalMIME decodes partially fetched parts into previews.
         .target(
@@ -61,13 +62,29 @@ let package = Package(
         ),
 
         // Local mail store (GRDB) and sync engine: implements MailLibrary and MailSyncEngine.
+        // MacalToday for `UnansweredInvitationsSource`, which `InvitationService` implements.
         .target(
             name: "MacalLibrary",
             dependencies: [
-                "MacalCore", "MacalMIME", "MacalIMAP", "MacalSMTP", "MacalAuth", "MacalAccounts",
+                "MacalCore", "MacalMIME", "MacalIMAP", "MacalSMTP", "MacalAuth", "MacalAccounts", "MacalToday",
                 .product(name: "GRDB", package: "GRDB.swift"),
             ]
         ),
+
+        // Command palette matching, ranking with recent use, and date queries. No dependencies.
+        .target(name: "MacalPalette"),
+
+        // The Today view's rules: agenda order, next event, meeting people matched to mail.
+        .target(name: "MacalToday", dependencies: ["MacalCore"]),
+
+        // Free slots from busy time, availability lines, and dates detected in message text.
+        // No dependencies.
+        .target(name: "MacalAvailability"),
+
+        // Calendar editing rules: where duplicated and pasted events go, the event clipboard,
+        // an event's plain-text form, and the event view's rules (repeat rules, alerts, timing
+        // edits, which fields changed and how they save). No dependencies (no EventKit).
+        .target(name: "MacalCalendar"),
 
         // Umbrella re-exporting every area for the app.
         .target(
@@ -75,15 +92,23 @@ let package = Package(
             dependencies: [
                 "MacalCore", "MacalMIME", "MacalIMAP", "MacalSMTP", "MacalAuth", "MacalAccounts",
                 "MacalLibrary",
+                "MacalPalette",
+                "MacalToday",
+                "MacalAvailability",
+                "MacalCalendar",
             ]
         ),
 
         .testTarget(name: "MacalCoreTests", dependencies: ["MacalCore"]),
         .testTarget(name: "MacalMIMETests", dependencies: ["MacalMIME"]),
         .testTarget(name: "MacalIMAPTests", dependencies: ["MacalIMAP"]),
-        .testTarget(name: "MacalSMTPTests", dependencies: ["MacalSMTP"]),
+        .testTarget(name: "MacalSMTPTests", dependencies: ["MacalSMTP", "MacalMIME"]),
         .testTarget(name: "MacalAuthTests", dependencies: ["MacalAuth"]),
         .testTarget(name: "MacalAccountsTests", dependencies: ["MacalAccounts"]),
         .testTarget(name: "MacalLibraryTests", dependencies: ["MacalLibrary"]),
+        .testTarget(name: "MacalPaletteTests", dependencies: ["MacalPalette"]),
+        .testTarget(name: "MacalTodayTests", dependencies: ["MacalToday"]),
+        .testTarget(name: "MacalAvailabilityTests", dependencies: ["MacalAvailability"]),
+        .testTarget(name: "MacalCalendarTests", dependencies: ["MacalCalendar"]),
     ]
 )

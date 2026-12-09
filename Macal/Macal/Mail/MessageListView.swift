@@ -22,10 +22,7 @@ struct MessageListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(.title2.weight(.semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 8)
+                ListHeaderTitle(title: title, controller: controller)
                 Button {
                     unreadOnly.toggle()
                 } label: {
@@ -43,7 +40,7 @@ struct MessageListView: View {
             .padding(.top, model.isSidebarVisible ? 22 : 14)
             .padding(.bottom, 8)
 
-            if list.hasLoaded && visibleMessages.isEmpty {
+            if list.hasLoaded && visibleMessages.isEmpty && !list.isSearch {
                 CalmMessage(title: isSyncing
                     ? "Checking for Mail…"
                     : (unreadOnly ? "No Unread Messages" : "No Messages"))
@@ -64,24 +61,21 @@ struct MessageListView: View {
 
     private var messages: some View {
         List(selection: $controller.selection) {
-            ForEach(visibleMessages) { message in
-                MessageRow(
-                    message: message,
-                    accountLabel: showsAccount
-                        ? model.account(withID: message.accountID).map { AccountLabel.short(for: $0.emailAddress) }
-                        : nil
-                )
+            let local = localRows
+            ForEach(local) { message in
+                row(message)
                 .tag(message.id)
                 .onAppear {
-                    if message.id == visibleMessages.last?.id { list.loadMore() }
+                    if message.id == local.last?.id { list.loadMore() }
                 }
             }
-            if list.isLoadingOlder {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
-                    .listRowSeparator(.hidden)
-                    .accessibilityLabel("Loading older messages")
+            if list.isSearch {
+                if list.hasLoaded && local.isEmpty {
+                    Text("No Messages Found")
+                        .foregroundStyle(.secondary)
+                        .selectionDisabled()
+                }
+                ServerSearchSection(list: list, rows: serverRows, row: row)
             }
         }
         .listStyle(.inset)
@@ -100,6 +94,32 @@ struct MessageListView: View {
         }
     }
 
+    /// The rows above the "On Server" section (all rows outside a search).
+    private var localRows: [MessageSummary] {
+        let server = Set(list.serverMessages.map(\.id))
+        return server.isEmpty ? visibleMessages : visibleMessages.filter { !server.contains($0.id) }
+    }
+
+    private var serverRows: [MessageSummary] {
+        let server = Set(list.serverMessages.map(\.id))
+        return visibleMessages.filter { server.contains($0.id) }
+    }
+
+    private func row(_ message: MessageSummary) -> MessageRow {
+        MessageRow(
+            message: message,
+            accountLabel: showsAccount
+                ? model.account(withID: message.accountID).map { AccountLabel.short(for: $0.emailAddress) }
+                : nil,
+            highlightTerms: highlightTerms
+        )
+    }
+
+    private var highlightTerms: [String] {
+        guard case .search(let query) = list.source else { return [] }
+        return query.parsed.highlightTerms
+    }
+
     /// Only the accounts this list draws from count: an empty folder of one account must not
     /// say "Checking for Mail…" just because some other account happens to be syncing.
     private var isSyncing: Bool {
@@ -107,7 +127,7 @@ struct MessageListView: View {
         case .folder(let id):
             guard let accountID = model.folder(withID: id)?.accountID else { return false }
             return model.syncStates[accountID] == .syncing
-        case .role, nil:
+        case .role, .search, nil:
             return model.syncStates.values.contains(.syncing)
         }
     }
@@ -123,6 +143,8 @@ struct MessageRow: View {
     let message: MessageSummary
     /// The short account label, e.g. "timal@gmail". Shown in unified mailboxes only.
     let accountLabel: String?
+    /// Search words marked in the subject and preview.
+    var highlightTerms: [String] = []
 
     /// `.increased` while the row is selected and drawn on the accent color.
     @Environment(\.backgroundProminence) private var prominence
@@ -169,11 +191,12 @@ struct MessageRow: View {
                         .monospacedDigit()
                         .fixedSize()
                 }
-                Text(message.subject.isEmpty ? "No Subject" : message.subject)
+                Text(SearchHighlight.attributed(
+                    message.subject.isEmpty ? "No Subject" : message.subject, terms: highlightTerms, onAccent: isSelected))
                     .fontWeight(isUnseen ? .semibold : .regular)
                     .lineLimit(1)
                 if let preview {
-                    Text(preview)
+                    Text(SearchHighlight.attributed(preview, terms: highlightTerms, onAccent: isSelected))
                         .foregroundStyle(.secondary)
                         .lineLimit(2, reservesSpace: false)
                         .padding(.top, 1)

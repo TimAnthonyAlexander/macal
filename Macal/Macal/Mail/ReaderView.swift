@@ -11,6 +11,11 @@ struct ReaderView: View {
     @Environment(AppModel.self) private var model
     @State private var state: LoadState = .loading
     @State private var allowsRemoteContent = false
+    /// The event created from a clicked date, open in the event view.
+    @State private var createdEvent: CalendarEvent?
+    @State private var showsCreatedEvent = false
+    @State private var createError: CalendarStore.StoreError?
+    @State private var lacksCalendarAccess = false
 
     private enum LoadState {
         case loading
@@ -21,6 +26,7 @@ struct ReaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             MessageHeaderView(message: message, controller: controller)
+            InvitationCard(message: message)
             if case .loaded(let content) = state {
                 let attachments = visibleAttachments(of: content)
                 if !attachments.isEmpty {
@@ -34,6 +40,15 @@ struct ReaderView: View {
             Divider()
             bodyView
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .popover(isPresented: $showsCreatedEvent, attachmentAnchor: .point(.top), arrowEdge: .top) {
+                    if let createdEvent {
+                        EventView(
+                            event: createdEvent, selectsTitle: true,
+                            onSaved: { self.createdEvent = $0 },
+                            onClose: { showsCreatedEvent = false }
+                        )
+                    }
+                }
         }
         // Subject and actions sit in the toolbar band, like the list title next to them.
         .ignoresSafeArea(.container, edges: model.isSidebarVisible ? .top : [])
@@ -47,6 +62,57 @@ struct ReaderView: View {
                 state = .failed(error.localizedDescription)
             }
         }
+        .alert(
+            createError?.title ?? "",
+            isPresented: Binding(get: { createError != nil }, set: { if !$0 { createError = nil } }),
+            presenting: createError
+        ) { _ in
+            Button("OK") {}
+        } message: { error in
+            Text(error.message)
+        }
+        .alert("No Calendar Access", isPresented: $lacksCalendarAccess) {
+            Button("Open System Settings") { model.calendarStore.openPrivacySettings() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Allow Macal to use your calendars in System Settings under Privacy & Security > Calendars.")
+        }
+    }
+
+    /// Creates an event for a clicked date right away and opens it in the event view, as a
+    /// double click in the calendar does. A time the user offered this sender in the message
+    /// this one answers becomes that exact slot.
+    private func openEvent(for link: DateLink) {
+        let message = message
+        Task {
+            let store = model.calendarStore
+            if store.access == .notDetermined { await store.requestAccess() }
+            guard store.access == .granted else {
+                lacksCalendarAccess = true
+                return
+            }
+            var offered: [DateInterval] = []
+            if link.hasTime, let library = model.library as? GRDBMailLibrary {
+                offered = await library.ownTextsAnswered(by: message).flatMap(OfferedSlots.ranges(inSentText:))
+            }
+            let suggestion = OfferedSlots.suggestedEvent(
+                for: link, subject: message.subject, sender: message.from.first.map(Self.senderText) ?? "",
+                offered: offered, slotMinutes: AvailabilitySettings(defaults: .standard).slotMinutes,
+                calendar: .autoupdatingCurrent)
+            if let event = store.createEvent(for: suggestion) {
+                createdEvent = event
+                showsCreatedEvent = true
+            } else {
+                createError = store.error
+                store.error = nil
+            }
+        }
+    }
+
+    /// "Anna Example <anna@example.com>", or the address alone.
+    private static func senderText(_ address: EmailAddress) -> String {
+        guard let name = address.name?.trimmingCharacters(in: .whitespaces), !name.isEmpty else { return address.address }
+        return "\(name) <\(address.address)>"
     }
 
     @ViewBuilder
@@ -65,10 +131,11 @@ struct ReaderView: View {
                     html: html,
                     allowsRemoteContent: allowsRemoteContent,
                     pageScroll: pageScroll,
-                    resolveInlineImage: inlineImageResolver(content)
+                    resolveInlineImage: inlineImageResolver(content),
+                    onDate: openEvent(for:)
                 )
             } else if let text = content.plainText, !text.isEmpty {
-                PlainTextMessageView(text: text, pageScroll: pageScroll)
+                PlainTextMessageView(text: text, pageScroll: pageScroll, onDate: openEvent(for:))
             } else {
                 CalmMessage(detail: "This message has no text.")
             }
@@ -92,6 +159,7 @@ struct ReaderView: View {
     private func visibleAttachments(of content: MessageContent) -> [IndexedAttachment] {
         let html = content.html?.lowercased() ?? ""
         return content.attachments.enumerated().compactMap { index, info in
+            if info.mimeType == "text/calendar", info.filename == nil { return nil }  // shown by InvitationCard
             if info.isInline, let cid = info.contentID, html.contains("cid:\(cid.lowercased())") {
                 return nil
             }

@@ -10,6 +10,9 @@ struct SettingsView: View {
             Tab("Calendars", systemImage: "calendar") {
                 CalendarsSettingsView()
             }
+            Tab("Availability", systemImage: "clock") {
+                AvailabilitySettingsView()
+            }
         }
         .frame(width: 720, height: 500)
     }

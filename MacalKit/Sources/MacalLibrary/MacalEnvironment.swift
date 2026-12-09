@@ -25,6 +25,7 @@ public enum MacalEnvironment {
     /// one IMAP write session per account (separate from the sync sessions); sending uses
     /// `SMTPClient`, and Microsoft Graph for Microsoft accounts whose SMTP sign-in is refused.
     /// `outboxWarnings.stream()` reports sends that went out but whose Sent copy failed.
+    /// `invitations` reads and answers invitations; answers are kept in `UserDefaults.standard`.
     public static func liveWithActions() throws -> (
         library: any MailLibrary,
         sync: any MailSyncEngine,
@@ -32,7 +33,8 @@ public enum MacalEnvironment {
         credentials: any CredentialStore,
         actions: any MailActions,
         outbox: any MailOutbox,
-        outboxWarnings: MailOutboxWarnings
+        outboxWarnings: MailOutboxWarnings,
+        invitations: InvitationService
     ) {
         let accounts = FileAccountRepository()
         let credentials = KeychainCredentialStore()
@@ -40,7 +42,8 @@ public enum MacalEnvironment {
         let store = try MailStore()
         let imap = NIOIMAPSessionFactory()
         let sync = DefaultMailSyncEngine(
-            accounts: accounts, credentials: provider, sessionFactory: imap, store: store
+            accounts: accounts, credentials: provider, sessionFactory: imap, store: store,
+            networkConditions: NetworkPathMonitor()
         )
         let library = GRDBMailLibrary(store: store, accounts: accounts, sessionPool: sync.sessionPool)
         let writeSessions = MailWriteSessionPool(sessionFactory: imap, credentials: provider)
@@ -52,6 +55,7 @@ public enum MacalEnvironment {
             writeSessions: writeSessions, smtp: SMTPClient(),
             graph: MicrosoftGraphMailSender(store: credentials), refresher: sync
         )
-        return (library, sync, accounts, credentials, actions, outbox, outbox.warnings)
+        let invitations = InvitationService(store: store, library: library, accounts: accounts, outbox: outbox)
+        return (library, sync, accounts, credentials, actions, outbox, outbox.warnings, invitations)
     }
 }

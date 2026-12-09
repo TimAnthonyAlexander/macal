@@ -73,7 +73,7 @@ public enum MessageBuilder {
         headers.append("MIME-Version: 1.0")
         headers.append("User-Agent: Macal")
 
-        var root = alternativePart(plain: plainText(message), html: htmlDocument(message))
+        var root = alternativePart(plain: plainText(message), html: htmlDocument(message), calendar: message.calendar)
         if !message.attachments.isEmpty {
             root = MIMEPart.multipart("mixed", [root] + message.attachments.map(attachmentPart))
         }
@@ -152,10 +152,10 @@ public enum MessageBuilder {
 
     // MARK: - Parts
 
-    static func alternativePart(plain text: String, html document: String) -> MIMEPart {
+    static func alternativePart(plain text: String, html document: String, calendar: OutgoingCalendarPart? = nil) -> MIMEPart {
         let plain = BodyEncoder.encodeText(text)
         let html = BodyEncoder.encodeText(document)
-        return .multipart("alternative", [
+        var parts: [MIMEPart] = [
             .leaf(headers: [
                 "Content-Type: text/plain; charset=utf-8",
                 "Content-Transfer-Encoding: \(plain.encoding)",
@@ -164,7 +164,18 @@ public enum MessageBuilder {
                 "Content-Type: text/html; charset=utf-8",
                 "Content-Transfer-Encoding: \(html.encoding)",
             ], body: Data(html.body.utf8)),
-        ])
+        ]
+        if let calendar {
+            // RFC 6047: the calendar object is the last (preferred) alternative, with the
+            // method repeated as a Content-Type parameter.
+            let method = calendar.method.uppercased().filter { $0.isLetter || $0 == "-" }
+            let encoded = BodyEncoder.encodeText(BodyEncoder.normalizeLineEndings(calendar.text))
+            parts.append(.leaf(headers: [
+                "Content-Type: text/calendar; charset=utf-8; method=\(method)",
+                "Content-Transfer-Encoding: \(encoded.encoding)",
+            ], body: Data(encoded.body.utf8)))
+        }
+        return .multipart("alternative", parts)
     }
 
     static func attachmentPart(_ attachment: OutgoingAttachment) -> MIMEPart {

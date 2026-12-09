@@ -29,6 +29,13 @@ final class MailController {
     /// A failed action, shown briefly at the bottom of the panel.
     private(set) var banner: Banner?
 
+    /// The text of the list's search field.
+    var searchText = ""
+    /// The search field replaces the list title.
+    var isSearchActive = false
+    /// Bumped to move the keyboard focus into the search field.
+    private(set) var searchFocusRequest = 0
+
     @ObservationIgnored weak var model: AppModel?
     @ObservationIgnored private var markReadTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
@@ -105,6 +112,33 @@ final class MailController {
     func dismissBanner() {
         bannerTask?.cancel()
         banner = nil
+    }
+
+    // MARK: Search
+
+    /// Shows the search field and focuses it (⌥⌘F).
+    func beginSearch() {
+        isSearchActive = true
+        searchFocusRequest += 1
+    }
+
+    /// Clears the search and brings the title back (Esc).
+    func endSearch() {
+        searchText = ""
+        isSearchActive = false
+    }
+
+    /// What the list shows for `source`: search results while the field has text.
+    func listSource(for source: MessageListModel.Source) -> MessageListModel.Source {
+        let text = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSearchActive, !text.isEmpty else { return source }
+        let scope: SearchScope =
+            switch source {
+            case .role(let role): .role(role)
+            case .folder(let id): .folder(id)
+            case .search(let query): query.scope
+            }
+        return .search(SearchQuery(searchText, scope: scope))
     }
 
     // MARK: Private

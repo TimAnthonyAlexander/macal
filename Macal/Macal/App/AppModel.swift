@@ -15,8 +15,12 @@ final class AppModel {
     let outbox: any MailOutbox
     let outboxWarnings: MailOutboxWarnings
     let calendarStore: CalendarStore
+    /// Invitations in mail: reading, answering, the unanswered list. Nil without a mail store.
+    let invitations: InvitationService?
     /// Sent messages waiting out the Undo Send delay.
     let sending: SendQueue
+    /// The main window's ⌘K command palette.
+    let palette = CommandPalette()
 
     /// The latest "sent, but no Sent copy" warning; the mail view shows it in its banner.
     private(set) var outboxNotice: MailController.Banner?
@@ -37,6 +41,42 @@ final class AppModel {
     /// The folder last picked in the Mailboxes pane, by `MailFolder.id`.
     var mailboxFolderID: String? {
         didSet { UserDefaults.standard.set(mailboxFolderID, forKey: Self.mailboxFolderKey) }
+    }
+
+    /// A message the palette or Today asked to open: the mail view of its folder selects the
+    /// message once it is listed, then clears this. With `searchesFirst` it searches for `query`
+    /// right away (the palette's search); otherwise only when the message is not among the
+    /// loaded rows.
+    var pendingMessage: PendingMessage?
+
+    struct PendingMessage: Equatable {
+        let id = UUID()
+        let folderID: String
+        let query: String
+        let messageID: String
+        var searchesFirst = true
+    }
+
+    /// Shows `message` selected in its folder under Mailboxes, without a search when it is
+    /// among the folder's loaded rows.
+    func open(_ message: MessageSummary) {
+        let folderID = "\(message.accountID.uuidString)|\(message.folderPath)"
+        pendingMessage = PendingMessage(
+            folderID: folderID,
+            query: TodayNavigation.searchText(locating: message) ?? "",
+            messageID: message.id,
+            searchesFirst: false
+        )
+        selection = .mailboxes
+        mailboxFolderID = folderID
+    }
+
+    /// Set by the mail list while it fetches older messages; the sidebar shows activity.
+    var isLoadingOlderMail = false
+
+    /// Mail is being fetched: a sync or a page of older messages. Shown quietly in the sidebar.
+    var isFetchingMail: Bool {
+        isLoadingOlderMail || syncStates.values.contains(.syncing)
     }
 
     var isSidebarVisible: Bool {
@@ -69,8 +109,10 @@ final class AppModel {
         actions: any MailActions,
         outbox: any MailOutbox,
         outboxWarnings: MailOutboxWarnings,
-        calendarStore: CalendarStore
+        calendarStore: CalendarStore,
+        invitations: InvitationService? = nil
     ) {
+        self.invitations = invitations
         self.library = library
         self.sync = sync
         self.accountRepository = accountRepository
@@ -107,7 +149,8 @@ final class AppModel {
             actions: backend.actions,
             outbox: backend.outbox,
             outboxWarnings: backend.outboxWarnings,
-            calendarStore: CalendarStore()
+            calendarStore: CalendarStore(),
+            invitations: backend.invitations
         )
         model.mailStoreError = backend.startupError
         return model

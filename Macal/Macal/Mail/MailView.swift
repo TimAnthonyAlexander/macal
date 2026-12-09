@@ -62,6 +62,8 @@ struct MailView: View {
     @State private var pageScroll = PageScrollRequest()
 
     static let listWidthRange = 260.0...560.0
+    static let searchDebounce = Duration.milliseconds(60)
+    static let serverSearchDelay = Duration.milliseconds(700)
 
     var body: some View {
         HStack(spacing: 0) {
@@ -97,24 +99,78 @@ struct MailView: View {
             ActionErrorBanner(controller: controller)
         }
         .focusedSceneValue(\.mailController, controller)
-        .task(id: source) {
+        .task(id: controller.listSource(for: source)) {
+            let shown = controller.listSource(for: source)
+            if case .search = shown {
+                // Typing restarts this task: a short pause before querying, and a stale
+                // query is cancelled before it runs.
+                try? await Task.sleep(for: Self.searchDebounce)
+                guard !Task.isCancelled else { return }
+            }
             controller.model = model
             controller.selection = []
-            controller.list.show(source, library: model.library, sync: model.sync) { [model, source] in
-                switch source {
+            controller.list.show(shown, library: model.library, sync: model.sync) { [model, shown] in
+                switch shown {
                 case .folder(let id): [id]
                 case .role(let role): model.folders(role: role).map(\.id)
+                case .search: []
                 }
             }
+            if case .search = shown {
+                // The server is asked once typing pauses.
+                try? await Task.sleep(for: Self.serverSearchDelay)
+                guard !Task.isCancelled else { return }
+                controller.list.searchServer()
+            }
         }
-        .onDisappear { controller.stop() }
+        .onChange(of: source) {
+            controller.endSearch()
+            beginPendingSearch()
+        }
+        .onChange(of: model.pendingMessage, initial: true) {
+            beginPendingSearch()
+        }
+        .onDisappear {
+            controller.stop()
+            model.isLoadingOlderMail = false
+        }
+        .onChange(of: controller.list.isLoadingOlder) { _, loading in
+            model.isLoadingOlderMail = loading
+        }
         .onChange(of: controller.list.messages) {
             // Keeps flags and other fields of the selection current.
             controller.listChanged()
+            selectPendingMessage()
         }
         .onChange(of: model.outboxNotice) { _, notice in
             if let notice { controller.showBanner(notice.text) }
         }
+    }
+
+    /// Shows the palette's search in this folder when the pending message lives here.
+    private func beginPendingSearch() {
+        guard let pending = model.pendingMessage, source == .folder(pending.folderID) else { return }
+        if pending.searchesFirst {
+            controller.isSearchActive = true
+            controller.searchText = pending.query
+        }
+        selectPendingMessage()
+    }
+
+    /// Selects the pending message once listed. A message opened without a search that is not
+    /// among the loaded rows is searched for instead.
+    private func selectPendingMessage() {
+        guard let pending = model.pendingMessage, source == .folder(pending.folderID) else { return }
+        guard controller.list.messages.contains(where: { $0.id == pending.messageID }) else {
+            if !pending.searchesFirst, controller.list.hasLoaded, !controller.list.isSearch,
+               !controller.isSearchActive, !pending.query.isEmpty {
+                controller.isSearchActive = true
+                controller.searchText = pending.query
+            }
+            return
+        }
+        controller.selection = [pending.messageID]
+        model.pendingMessage = nil
     }
 
     private var isUnified: Bool {
@@ -128,6 +184,8 @@ struct MailView: View {
         case .folder(let id):
             guard let folder = model.folder(withID: id) else { return "" }
             return FolderTree.title(for: folder)
+        case .search:
+            return "Search"
         }
     }
 }

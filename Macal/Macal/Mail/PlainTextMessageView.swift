@@ -1,11 +1,13 @@
 import AppKit
+import MacalKit
 import SwiftUI
 
-/// A plain-text body: selectable, links detected and clickable, colors following the
-/// system appearance.
+/// A plain-text body: selectable, links and dates detected and clickable, colors following
+/// the system appearance. Links open in the browser; dates call `onDate`.
 struct PlainTextMessageView: NSViewRepresentable {
     let text: String
     let pageScroll: PageScrollRequest
+    var onDate: (DateLink) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -20,11 +22,9 @@ struct PlainTextMessageView: NSViewRepresentable {
             textView.drawsBackground = false
             textView.textContainerInset = NSSize(width: 16, height: 14)
             textView.isAutomaticLinkDetectionEnabled = false
-            textView.linkTextAttributes = [
-                .foregroundColor: NSColor.linkColor,
-                .underlineStyle: NSUnderlineStyle.single.rawValue,
-                .cursor: NSCursor.pointingHand,
-            ]
+            // Each link carries its own look (see `attributed`): web links blue, dates dotted.
+            textView.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+            textView.delegate = context.coordinator
             textView.setAccessibilityLabel("Message")
         }
         return scrollView
@@ -32,6 +32,7 @@ struct PlainTextMessageView: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.onDate = onDate
         if coordinator.shownText != text, let textView = scrollView.documentView as? NSTextView {
             coordinator.shownText = text
             textView.textStorage?.setAttributedString(Self.attributed(text))
@@ -43,9 +44,16 @@ struct PlainTextMessageView: NSViewRepresentable {
         }
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, NSTextViewDelegate {
         var shownText: String?
         var lastScrollID = 0
+        var onDate: (DateLink) -> Void = { _ in }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL, let date = DateLink(url: url) else { return false }
+            onDate(date)
+            return true
+        }
     }
 
     private static func attributed(_ text: String) -> NSAttributedString {
@@ -56,12 +64,20 @@ struct PlainTextMessageView: NSViewRepresentable {
             .foregroundColor: NSColor.textColor,
             .paragraphStyle: paragraph,
         ])
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-            for match in detector.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length)) {
-                if let url = match.url {
-                    result.addAttribute(.link, value: url, range: match.range)
-                }
-            }
+        let found = DateDetection.detect(in: text)
+        for link in found.links {
+            result.addAttributes([
+                .link: link.url,
+                .foregroundColor: NSColor.linkColor,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+            ], range: link.range)
+        }
+        for date in found.dates {
+            result.addAttributes([
+                .link: date.link.url,
+                .underlineStyle: NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue,
+                .underlineColor: NSColor.secondaryLabelColor,
+            ], range: date.range)
         }
         return result
     }

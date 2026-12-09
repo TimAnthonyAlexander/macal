@@ -25,6 +25,7 @@ struct ComposeWindow: View {
     @State private var hostWindow = WindowReference()
     @State private var isImporting = false
     @State private var isDropTargeted = false
+    @State private var showsAvailability = false
     @State private var focusRequests = RecipientFocusRequests()
     @FocusState private var isSubjectFocused: Bool
     @AppStorage("compose.showsFormatBar") private var showsFormatBar = false
@@ -266,6 +267,18 @@ struct ComposeWindow: View {
             .keyboardShortcut("a", modifiers: [.shift, .command])
             .help("Attach Files… (⇧⌘A)")
             .disabled(!compose.isEditable)
+
+            Button {
+                showsAvailability = true
+            } label: {
+                Label("Insert Availability", systemImage: "calendar.badge.clock")
+            }
+            .keyboardShortcut("a", modifiers: [.option, .command])
+            .help("Insert Availability (⌥⌘A)")
+            .disabled(!compose.isEditable || compose.phase != .editing)
+            .popover(isPresented: $showsAvailability, arrowEdge: .bottom) {
+                AvailabilityPicker(store: model.calendarStore) { editor.insertLines($0) }
+            }
 
             Menu {
                 Button("Delete Draft", role: .destructive, action: deleteDraft)

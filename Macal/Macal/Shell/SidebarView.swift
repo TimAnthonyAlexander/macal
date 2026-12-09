@@ -1,13 +1,15 @@
 import MacalKit
 import SwiftUI
 
-/// Inbox, Sent and Junk across all accounts, then Calendar, then Mailboxes, and a Settings
+/// Today, then Inbox, Sent and Junk across all accounts, then Calendar, then Mailboxes, and a Settings
 /// button at the bottom. Individual folders and the calendar list live elsewhere.
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         List(selection: selection) {
+            row(.today)
+            divider
             row(.inbox, count: model.unseenCount(role: .inbox))
             row(.sent)
             row(.junk, count: model.unseenCount(role: .junk))
@@ -31,8 +33,18 @@ struct SidebarView: View {
                 .help("Settings")
                 .accessibilityLabel("Settings")
                 Spacer()
+                if model.isFetchingMail {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .opacity(0.5)
+                        .help("Checking for mail")
+                        .accessibilityLabel("Checking for mail")
+                        .transition(.opacity)
+                }
             }
+            .animation(.easeInOut(duration: 0.3), value: model.isFetchingMail)
             .padding(.leading, 14)
+            .padding(.trailing, 16)
             .padding(.bottom, 10)
         }
     }

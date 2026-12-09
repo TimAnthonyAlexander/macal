@@ -55,12 +55,17 @@ public struct OutgoingMessage: Sendable, Hashable {
     public var inReplyTo: String?
     /// For replies: the original's References plus its Message-ID, oldest first.
     public var references: [String]
+    /// An iMIP (RFC 6047) calendar object, sent as a third alternative next to the text and
+    /// HTML parts, e.g. the METHOD:REPLY that answers an invitation.
+    public var calendar: OutgoingCalendarPart?
 
     public init(
         from: EmailAddress, to: [EmailAddress], cc: [EmailAddress] = [], bcc: [EmailAddress] = [],
         subject: String, body: String, htmlBody: String? = nil, quoted: QuotedOriginal? = nil,
-        attachments: [OutgoingAttachment] = [], inReplyTo: String? = nil, references: [String] = []
+        attachments: [OutgoingAttachment] = [], inReplyTo: String? = nil, references: [String] = [],
+        calendar: OutgoingCalendarPart? = nil
     ) {
+        self.calendar = calendar
         self.from = from
         self.to = to
         self.cc = cc
@@ -92,6 +97,19 @@ public struct QuotedOriginal: Sendable, Hashable {
         self.text = text
         self.html = html
         self.isForward = isForward
+    }
+}
+
+/// A text/calendar body part: `Content-Type: text/calendar; charset=utf-8; method=<method>`.
+public struct OutgoingCalendarPart: Sendable, Hashable {
+    /// The iTIP method, e.g. "REPLY". Must match the METHOD inside `text`.
+    public var method: String
+    /// The VCALENDAR object, folded, with CRLF line endings.
+    public var text: String
+
+    public init(method: String, text: String) {
+        self.method = method
+        self.text = text
     }
 }
 

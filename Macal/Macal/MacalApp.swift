@@ -100,18 +100,22 @@ struct MacalCommands: Commands {
     @FocusedValue(\.mailController) private var mail
     @FocusedValue(\.composeModel) private var compose
     @FocusedValue(\.composeActions) private var composeActions
+    @FocusedValue(\.commandPalette) private var palette
+    @FocusedValue(\.calendarCommands) private var calendar
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("New Message") {
-                openWindow.compose(.new(accountID: model.defaultComposeAccountID()), model: model)
+            Button(AppCommand.newMessage.title) {
+                AppCommand.newMessage.run(model) { openWindow.compose($0, model: model) }
             }
             .keyboardShortcut(newMessageShortcut)
-            .disabled(model.accounts.isEmpty)
-            Button("Get New Mail") { model.refresh() }
-                .keyboardShortcut("n", modifiers: [.shift, .command])
-                .disabled(model.accounts.isEmpty)
+            .disabled(!AppCommand.newMessage.isEnabled(model))
+            Button(AppCommand.getNewMail.title) {
+                AppCommand.getNewMail.run(model) { openWindow.compose($0, model: model) }
+            }
+            .keyboardShortcut("n", modifiers: [.shift, .command])
+            .disabled(!AppCommand.getNewMail.isEnabled(model))
         }
         CommandMenu("Message") {
             Button("Send") { composeActions?.send() }
@@ -126,6 +130,21 @@ struct MacalCommands: Commands {
             Divider()
             commands(MailCommand.mark)
         }
+        CommandGroup(after: .pasteboard) {
+            // Only while the calendar grid has focus. Cut, Copy, Paste and Delete above act on
+            // its events through the grid's own handlers.
+            if let calendar {
+                Button("Duplicate") { calendar.duplicate?() }
+                    .keyboardShortcut("d", modifiers: .command)
+                    .disabled(calendar.duplicate == nil)
+            }
+        }
+        CommandGroup(before: .textEditing) {
+            // ⌘F stays Find in the reader.
+            Button("Search Mail") { mail?.beginSearch() }
+                .keyboardShortcut("f", modifiers: [.option, .command])
+                .disabled(mail == nil)
+        }
         CommandGroup(replacing: .sidebar) {
             Button(model.isSidebarVisible ? "Hide Sidebar" : "Show Sidebar") {
                 model.toggleSidebar()
@@ -133,7 +152,15 @@ struct MacalCommands: Commands {
             .keyboardShortcut("s", modifiers: [.control, .command])
         }
         CommandGroup(before: .toolbar) {
-            // ⌘1 to ⌘5 pick the sidebar items. The calendar's Day/Week/Month use ⌥⌘1/2/3.
+            // A main-window feature, disabled while any other window is key. In a compose
+            // window ⌘K is Add Link: its text view handles the key before the menu sees it.
+            // (It lives here because a group placed before the replaced .sidebar group is
+            // dropped from the menu.)
+            Button("Command Palette…") { model.palette.toggle(mail: mail) }
+                .keyboardShortcut("k", modifiers: .command)
+                .disabled(palette == nil || compose != nil)
+            Divider()
+            // ⌘1 to ⌘6 pick the sidebar items. The calendar's Day/Week/Month use ⌥⌘1/2/3.
             ForEach(Array(SidebarSelection.allCases.enumerated()), id: \.element) { index, item in
                 Button(item.title) { model.selection = item }
                     .keyboardShortcut(KeyEquivalent(Character(String(index + 1))), modifiers: .command)
@@ -148,7 +175,8 @@ struct MacalCommands: Commands {
     }
 
     /// Menu items for the selection of the key main window; disabled anywhere else, so
-    /// ⌫ and the other keys never act on mail from a compose or settings window.
+    /// ⌫ and the other keys never act on mail from a compose or settings window. Disabled
+    /// while the command palette is open too, so ⌫ edits its field instead of trashing mail.
     private func commands(_ commands: [MailCommand]) -> some View {
         ForEach(commands, id: \.self) { command in
             Button(command.title(mail)) {
@@ -156,7 +184,7 @@ struct MacalCommands: Commands {
                 command.run(mail) { openWindow.compose($0, model: model) }
             }
             .keyboardShortcut(command.shortcut)
-            .disabled(!command.isEnabled(mail))
+            .disabled(!command.isEnabled(mail) || model.palette.isPresented)
         }
     }
 }

@@ -145,6 +145,12 @@ final class FakeIMAPServer: IMAPSessionFactory {
         var previewRequests: [(String, [UInt32])] = []
         /// When set, `fetchPreviews` fails with this.
         var previewError: IMAPError?
+        /// Folder and criteria of each `searchUIDs` call.
+        var searchRequests: [(UUID, String, [IMAPSearchCriterion])] = []
+        /// Folders whose `searchUIDs` fails with `commandFailed`.
+        var refusedSearchFolders: Set<String> = []
+        /// UIDs passed to `fetchRawMessage`, per account and folder.
+        var rawFetches: [(UUID, String, UInt32)] = []
     }
 
     let state = Mutex(State())
@@ -182,6 +188,14 @@ final class FakeIMAPServer: IMAPSessionFactory {
 
     func setFlags(_ accountID: UUID, _ path: String, uid: UInt32, _ flags: MessageFlags) {
         state.withLock { $0.folders[accountID]?[path]?.messages[uid]?.flags = flags }
+    }
+
+    func setSubject(_ accountID: UUID, _ path: String, uid: UInt32, _ subject: String) {
+        state.withLock { $0.folders[accountID]?[path]?.messages[uid]?.subject = subject }
+    }
+
+    func setRaw(_ accountID: UUID, _ path: String, uid: UInt32, _ raw: Data) {
+        state.withLock { $0.folders[accountID]?[path]?.raw[uid] = raw }
     }
 
     /// Renumbers every message under a new UIDVALIDITY, like a rebuilt mailbox.
@@ -277,7 +291,10 @@ struct FakeSession: IMAPSession {
 
     func fetchRawMessage(in folderPath: String, uid: UInt32) async throws -> Data {
         let folder = try folder(folderPath)
-        server.state.withLock { $0.rawFetchCount += 1 }
+        server.state.withLock {
+            $0.rawFetchCount += 1
+            $0.rawFetches.append((accountID, folderPath, uid))
+        }
         guard let raw = folder.raw[uid] else {
             throw IMAPError.commandFailed(command: "UID FETCH", message: "No message with UID \(uid)")
         }
@@ -301,4 +318,46 @@ extension FakeSession: IMAPPreviewSession {
         for uid in uids where folder.messages[uid] != nil { previews[uid] = "Preview \(uid)" }
         return previews
     }
+}
+
+extension FakeSession: IMAPSearchSession {
+    /// Matches case and diacritic insensitive substrings: TEXT in the subject and addresses,
+    /// X-GM-RAW's words (operators skipped) in the subject.
+    func searchUIDs(
+        in folderPath: String, matching criteria: [IMAPSearchCriterion]
+    ) async throws -> (uidValidity: UInt32, uids: [UInt32]) {
+        let folder = try folder(folderPath)
+        let refused = server.state.withLock { state -> Bool in
+            state.searchRequests.append((accountID, folderPath, criteria))
+            return state.refusedSearchFolders.contains(folderPath)
+        }
+        if refused { throw IMAPError.commandFailed(command: "UID SEARCH", message: "refused") }
+        func contains(_ haystack: String, _ needle: String) -> Bool {
+            haystack.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        func addresses(_ list: [EmailAddress]) -> String {
+            list.map { "\($0.name ?? "") \($0.address)" }.joined(separator: " ")
+        }
+        func matches(_ message: MessageSummary, _ criterion: IMAPSearchCriterion) -> Bool {
+            switch criterion {
+            case .text(let text):
+                contains(message.subject + " " + addresses(message.from + message.to + message.cc), text)
+            case .from(let text): contains(addresses(message.from), text)
+            case .to(let text): contains(addresses(message.to + message.cc), text)
+            case .subject(let text): contains(message.subject, text)
+            case .unseen: !message.flags.contains(.seen)
+            case .flagged: message.flags.contains(.flagged)
+            case .before, .since: true
+            case .gmailRaw(let raw):
+                raw.split(separator: " ").filter { !$0.contains(":") }.allSatisfy { contains(message.subject, String($0)) }
+            }
+        }
+        let uids = folder.messages.values.filter { message in criteria.allSatisfy { matches(message, $0) } }.map(\.uid)
+        return (folder.uidValidity, uids.sorted())
+    }
+}
+
+/// Fixed `NetworkConditions` for tests.
+struct FixedNetwork: NetworkConditions {
+    var allowsBackgroundDownloads: Bool
 }

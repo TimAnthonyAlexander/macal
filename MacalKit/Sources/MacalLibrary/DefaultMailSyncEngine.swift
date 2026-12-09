@@ -18,6 +18,8 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
     private let syncer: FolderSyncer
     private let syncInterval: Duration
     private let broadcaster = SyncStateBroadcaster()
+    /// Downloads the window's bodies after each successful sync. Nil: bodies only on demand.
+    private let prefetcher: BodyPrefetcher?
 
     private var isStarted = false
     private var knownAccounts: [UUID: MailAccount] = [:]
@@ -29,13 +31,17 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
 
     /// - Parameters:
     ///   - pageSize: Messages fetched on a folder's first sync and per `loadOlder` call.
+    ///   - networkConditions: When given, the bodies of each folder's newest `pageSize`
+    ///     messages are downloaded and indexed in the background after every sync, while
+    ///     these conditions allow it. Nil downloads bodies only when a message is opened.
     public init(
         accounts: any AccountRepository,
         credentials: any CredentialProvider,
         sessionFactory: any IMAPSessionFactory,
         store: MailStore,
         syncInterval: Duration = .seconds(120),
-        pageSize: Int = 200
+        pageSize: Int = 200,
+        networkConditions: (any NetworkConditions)? = nil
     ) {
         self.accounts = accounts
         self.store = store
@@ -43,6 +49,14 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         let pool = MailSessionPool(sessionFactory: sessionFactory, credentials: credentials)
         self.sessionPool = pool
         self.syncer = FolderSyncer(store: store, sessions: pool, pageSize: pageSize)
+        self.prefetcher = networkConditions.map {
+            BodyPrefetcher(store: store, sessions: pool, network: $0, perFolder: pageSize)
+        }
+    }
+
+    /// Waits for the account's background body downloads to finish. For tests.
+    func waitForBodyPrefetch(accountID: UUID) async {
+        await prefetcher?.waitUntilIdle(accountID: accountID)
     }
 
     // MARK: - MailSyncEngine
@@ -59,6 +73,7 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         for task in periodicTasks.values { task.cancel() }
         periodicTasks.removeAll()
         for task in syncTasks.values { task.cancel() }
+        await prefetcher?.cancelAll()
         for task in Array(tails.values) { await task.value }
         await sessionPool.logoutAll()
     }
@@ -152,6 +167,7 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
             knownAccounts[id] = nil
             periodicTasks.removeValue(forKey: id)?.cancel()
             syncTasks[id]?.cancel()
+            await prefetcher?.cancel(accountID: id)
             if let tail = tails[id] { await tail.value }
             await sessionPool.remove(accountID: id)
             try? await store.purgeAccount(id)
@@ -193,6 +209,7 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         guard let account = knownAccounts[id] else { return }
         let syncer = self.syncer
         let broadcaster = self.broadcaster
+        let prefetcher = self.prefetcher
         let task = makeQueuedTask(id) {
             guard !Task.isCancelled else { return }
             let previous = broadcaster.state(for: id)
@@ -200,6 +217,8 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
             do {
                 try await syncer.syncAccount(account)
                 broadcaster.set(.idle(lastSync: Date()), for: id)
+                // After the previews; runs on its own, so the sync queue does not wait for it.
+                await prefetcher?.schedule(account)
             } catch {
                 if let state = Self.failureState(for: error) {
                     broadcaster.set(state, for: id)

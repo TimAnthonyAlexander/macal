@@ -294,6 +294,27 @@ final class RichTextController {
         return URL(string: "https://\(trimmed)")
     }
 
+    // MARK: Plain lines
+
+    /// Inserts `lines` as plain paragraphs at the insertion point (replacing a selection), each
+    /// on a line of its own, puts the insertion point after them and focuses the editor.
+    func insertLines(_ lines: [String]) {
+        guard !lines.isEmpty, let textView, textView.isEditable, let storage = textView.textStorage else { return }
+        let string = storage.string as NSString
+        let range = NSIntersectionRange(textView.selectedRange(), NSRange(location: 0, length: string.length))
+        var text = lines.joined(separator: "\n")
+        if range.location > 0, string.character(at: range.location - 1) != 0x0A { text = "\n" + text }
+        let end = NSMaxRange(range)
+        if end < string.length, string.character(at: end) != 0x0A { text += "\n" }
+        guard textView.shouldChangeText(in: range, replacementString: text) else { return }
+        storage.replaceCharacters(in: range, with: Self.attributed(text))
+        textView.didChangeText()
+        textView.setSelectedRange(NSRange(location: range.location + (text as NSString).length, length: 0))
+        textView.typingAttributes = Self.baseAttributes
+        textView.window?.makeFirstResponder(textView)
+        updateState()
+    }
+
     // MARK: State
 
     func updateState() {

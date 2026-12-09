@@ -21,8 +21,9 @@ public enum MailLibraryError: Error, Sendable, Hashable, LocalizedError {
 /// `MailLibrary` on the local `MailStore`. Streams are GRDB `ValueObservation`s: they emit
 /// the current value first, then every change, and stop observing when the stream ends.
 public final class GRDBMailLibrary: MailLibrary {
-    private let store: MailStore
-    private let accounts: any AccountRepository
+    /// Internal for the offered-times lookup (`GRDBMailLibrary+Offers.swift`).
+    let store: MailStore
+    let accounts: any AccountRepository
     private let sessionPool: MailSessionPool
     private let observationQueue = DispatchQueue(label: "de.timanthonyalexander.Macal.library-observation")
 
@@ -137,6 +138,40 @@ public final class GRDBMailLibrary: MailLibrary {
         return (try? await store.dbPool.read { db in
             try MailStore.fetchAddressSuggestions(db, matching: query, limit: limit, lastAddresses: own)
         }) ?? []
+    }
+
+    // MARK: - Search
+
+    /// The calendar `before:` and `after:` days are read in.
+    let searchCalendar = Calendar.autoupdatingCurrent
+
+    /// From the store's `messageSearch` index (see `MailStore+Search.swift`).
+    public func search(_ query: SearchQuery, limit: Int) -> AsyncStream<[MessageSummary]> {
+        let parsed = query.parsed
+        let scope = query.scope
+        let calendar = searchCalendar
+        guard !parsed.isEmpty else {
+            return AsyncStream { continuation in continuation.yield([]) }
+        }
+        return observe { db in
+            try MailStore.fetchSearch(db, query: parsed, scope: scope, limit: limit, calendar: calendar)
+        }
+    }
+
+    public func searchServer(_ query: SearchQuery, limit: Int) async throws -> [MessageSummary] {
+        try await ServerSearcher(store: store, sessions: sessionPool, accounts: accounts).search(query, limit: limit)
+    }
+
+    // MARK: - Messages from people
+
+    /// From the store's `messageAddress` table (see `MailStore.fetchMessages(_:fromAddresses:since:limit:)`).
+    public func messages(fromAddresses: Set<String>, since: Date, limit: Int) -> AsyncStream<[MessageSummary]> {
+        let keys = Set(fromAddresses.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty })
+        guard !keys.isEmpty, limit > 0 else {
+            return AsyncStream { continuation in continuation.yield([]) }
+        }
+        return observe { db in try MailStore.fetchMessages(db, fromAddresses: keys, since: since, limit: limit) }
     }
 
     // MARK: - Helpers

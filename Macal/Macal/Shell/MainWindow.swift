@@ -48,11 +48,15 @@ struct MainWindow: View {
         .sheet(item: $model.reauthenticationAccount) { account in
             ReauthenticateSheet(account: account)
         }
+        .overlay { CommandPaletteOverlay() }
+        .focusedSceneValue(\.commandPalette, model.palette)
     }
 
     @ViewBuilder
     private var content: some View {
         switch model.selection {
+        case .today:
+            TodayView(store: model.calendarStore)
         case .calendar:
             CalendarRootView(store: model.calendarStore)
         case .mailboxes:

@@ -36,13 +36,17 @@ public final class MailStore: Sendable {
         var configuration = Configuration()
         configuration.foreignKeysEnabled = true
         dbPool = try DatabasePool(path: path, configuration: configuration)
-        try Self.migrator.migrate(dbPool)
+        try Self.migrator(bodiesDirectory: bodiesDirectory).migrate(dbPool)
         try sweepOrphanBodies()
     }
 
     // MARK: - Schema
 
-    static var migrator: DatabaseMigrator {
+    /// The migrations without access to body files (`v5` then indexes no bodies).
+    static var migrator: DatabaseMigrator { migrator(bodiesDirectory: nil) }
+
+    /// - Parameter bodiesDirectory: Where `v5` reads already downloaded bodies to index them.
+    static func migrator(bodiesDirectory: URL?) -> DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1") { db in
             try db.create(table: "folder") { t in
@@ -136,6 +140,11 @@ public final class MailStore: Sendable {
             try db.alter(table: "message") { t in
                 t.add(column: "preview", .text)
             }
+        }
+        migrator.registerMigration("v5") { db in
+            // Full-text search (`messageSearch`, see MailStore+Search.swift), filled from the
+            // cached rows and bodies.
+            try Self.createSearchIndex(db, bodiesDirectory: bodiesDirectory)
         }
         return migrator
     }
@@ -477,12 +486,13 @@ public final class MailStore: Sendable {
         return try? await Self.readFile(bodiesDirectory.appending(path: file, directoryHint: .notDirectory))
     }
 
-    /// Stores the raw message as a file and links it to its row. If the row is gone (deleted
-    /// meanwhile), the file is removed again.
+    /// Stores the raw message as a file, links it to its row and indexes its text for search.
+    /// If the row is gone (deleted meanwhile), the file is removed again.
     func storeRawBody(_ data: Data, for message: MessageSummary) async throws {
         let file = Self.bodyFileName(for: message)
         let url = bodiesDirectory.appending(path: file, directoryHint: .notDirectory)
         try await Self.writeFile(data, to: url)
+        let text = await Self.searchableBody(data)
         let linked = try await dbPool.write { db -> Bool in
             try db.execute(
                 sql: """
@@ -491,7 +501,9 @@ public final class MailStore: Sendable {
                     """,
                 arguments: [file, message.accountID.uuidString, message.folderPath, message.uidValidity, message.uid]
             )
-            return db.changesCount > 0
+            guard db.changesCount > 0 else { return false }
+            try Self.indexBody(text, of: message, in: db)
+            return true
         }
         if !linked { removeBodyFiles([file]) }
     }

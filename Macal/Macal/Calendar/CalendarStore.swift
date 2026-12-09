@@ -1,6 +1,7 @@
 import AppKit
 import EventKit
 import Foundation
+import MacalKit
 import Observation
 import SwiftUI
 
@@ -27,7 +28,11 @@ final class CalendarStore {
 
     private(set) var hiddenCalendarIDs: Set<String>
 
-    @ObservationIgnored private let eventStore: EKEventStore?
+    /// The last copied or cut event. Kept here so it outlives the calendar view.
+    @ObservationIgnored var clipboard = EventClipboard<CalendarEvent>()
+
+    /// Internal for the invitation extension (`CalendarStore+Invitations.swift`).
+    @ObservationIgnored let eventStore: EKEventStore?
     @ObservationIgnored private var changeObserver: NSObjectProtocol?
     @ObservationIgnored private var inMemoryEvents: [CalendarEvent] = []
 
@@ -212,7 +217,10 @@ final class CalendarStore {
             notes: event.notes?.nilIfBlank,
             url: event.url,
             isRecurring: event.hasRecurrenceRules || event.isDetached,
-            isEditable: calendar?.allowsContentModifications ?? false
+            isEditable: calendar?.allowsContentModifications ?? false,
+            isFree: event.availability == .free,
+            isDeclined: event.attendees?.contains { $0.isCurrentUser && $0.participantStatus == .declined } ?? false,
+            isInvitation: event.hasAttendees && event.organizer.map { !$0.isCurrentUser } ?? false
         )
     }
 
@@ -221,23 +229,36 @@ final class CalendarStore {
     /// Creates or updates the event described by `draft`. Returns false and sets `error` on failure.
     @discardableResult
     func save(_ draft: EventDraft, span: RecurrenceSpan = .thisEvent) -> Bool {
+        write(draft, span: span) != nil
+    }
+
+    /// Creates "New Event" (or `title`) at `timing` in the default calendar, right away, for the
+    /// event view to open. Returns nil and sets `error` on failure.
+    func createEvent(at timing: EventTiming, title: String = "New Event", notes: String = "") -> CalendarEvent? {
+        var draft = EventDraft(start: timing.start, end: timing.end, isAllDay: timing.isAllDay, calendarID: defaultCalendarID)
+        draft.title = title
+        draft.notes = notes
+        return write(draft, span: .thisEvent)
+    }
+
+    /// Writes `draft` and returns the saved event, or nil after setting `error`.
+    private func write(_ draft: EventDraft, span: RecurrenceSpan) -> CalendarEvent? {
         let failureTitle = draft.isNew ? "Couldn't Create Event" : "Couldn't Save Event"
         guard let calendarID = draft.calendarID else {
-            error = StoreError(title: failureTitle, message: "Choose a calendar for this event.")
-            return false
+            error = StoreError(title: failureTitle, message: "There is no calendar you can add events to.")
+            return nil
         }
-        let (start, end) = normalizedDates(for: draft)
+        let (start, end) = Self.normalizedDates(isAllDay: draft.isAllDay, start: draft.start, end: draft.end)
 
         guard let eventStore else {
-            saveInMemory(draft, calendarID: calendarID, start: start, end: end)
-            return true
+            return saveInMemory(draft, calendarID: calendarID, start: start, end: end)
         }
 
         let event: EKEvent
         if let original = draft.original {
             guard let existing = ekEvent(for: original) else {
                 error = StoreError(title: failureTitle, message: "The event no longer exists.")
-                return false
+                return nil
             }
             event = existing
         } else {
@@ -247,7 +268,7 @@ final class CalendarStore {
         guard let calendar = eventStore.calendar(withIdentifier: calendarID),
               calendar.allowsContentModifications else {
             error = StoreError(title: failureTitle, message: "The selected calendar is read-only.")
-            return false
+            return nil
         }
 
         event.calendar = calendar
@@ -261,22 +282,178 @@ final class CalendarStore {
         do {
             try eventStore.save(event, span: span.ekSpan, commit: true)
             revision += 1
-            return true
+            return Self.snapshot(event)
         } catch {
             eventStore.reset()
             self.error = StoreError(title: failureTitle, message: error.localizedDescription)
             revision += 1
-            return false
+            return nil
         }
     }
 
-    /// Moves an occurrence to a new time range, keeping everything else.
+    // MARK: Event view
+
+    /// A failed write from the event view, as one sentence shown in place.
+    struct WriteError: Error {
+        let message: String
+    }
+
+    /// Everything the event view shows for `event`, or nil when it no longer exists.
+    func details(for event: CalendarEvent) -> EventDetails? {
+        guard eventStore != nil else { return inMemoryDetails(for: event) }
+        guard let ekEvent = ekEvent(for: event) else { return nil }
+        let calendarWritable = ekEvent.calendar?.allowsContentModifications ?? false
+        let organizerIsMe = ekEvent.organizer?.isCurrentUser ?? false
+        let isInvitation = ekEvent.hasAttendees && ekEvent.organizer != nil && !organizerIsMe
+
+        var zone: TimeZone?
+        if !ekEvent.isAllDay, let eventZone = ekEvent.timeZone,
+           eventZone.secondsFromGMT(for: ekEvent.startDate) != TimeZone.autoupdatingCurrent.secondsFromGMT(for: ekEvent.startDate) {
+            zone = eventZone
+        }
+
+        return EventDetails(
+            fields: Self.fields(of: ekEvent),
+            otherTimeZone: zone,
+            attendees: Self.attendees(of: ekEvent),
+            isReadOnly: !calendarWritable || isInvitation,
+            canDelete: calendarWritable,
+            needsAnswer: isInvitation && (ekEvent.attendees ?? []).contains { $0.isCurrentUser && $0.participantStatus == .pending },
+            externalID: ekEvent.calendarItemExternalIdentifier,
+            isRecurring: ekEvent.hasRecurrenceRules || ekEvent.isDetached
+        )
+    }
+
+    /// Writes the parts of `new` that differ from `old` to `event` and returns the saved
+    /// occurrence (its identifier and start can change), or a one-sentence error.
+    func update(
+        _ event: CalendarEvent, from old: EventFields, to new: EventFields, span: RecurrenceSpan
+    ) -> Result<CalendarEvent, WriteError> {
+        let changes = new.changes(from: old)
+        guard let eventStore else { return updateInMemory(event, to: new) }
+        guard let ekEvent = ekEvent(for: event) else {
+            return .failure(WriteError(message: "The event no longer exists."))
+        }
+        if changes.contains(.calendar) {
+            guard let calendar = eventStore.calendar(withIdentifier: new.calendarID), calendar.allowsContentModifications else {
+                return .failure(WriteError(message: "That calendar is read-only."))
+            }
+            ekEvent.calendar = calendar
+        }
+        if changes.contains(.title) {
+            ekEvent.title = new.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfBlank ?? "New Event"
+        }
+        if changes.contains(.timing) {
+            let (start, end) = Self.normalizedDates(isAllDay: new.isAllDay, start: new.start, end: new.end)
+            ekEvent.isAllDay = new.isAllDay
+            ekEvent.startDate = start
+            ekEvent.endDate = end
+        }
+        if changes.contains(.repeatRule) {
+            ekEvent.recurrenceRules = new.repeatRule.map { [EKRecurrenceRule(rule: $0)] }
+        }
+        if changes.contains(.alerts) {
+            ekEvent.alarms = new.alerts.map(EKAlarm.init(alert:))
+        }
+        if changes.contains(.location) { ekEvent.location = new.location.nilIfBlank }
+        if changes.contains(.url) {
+            switch EventURL(parsing: new.url) {
+            case .none: ekEvent.url = nil
+            case .url(let url): ekEvent.url = url
+            case .invalid: return .failure(WriteError(message: "That isn’t a web address."))
+            }
+        }
+        if changes.contains(.notes) { ekEvent.notes = new.notes.nilIfBlank }
+
+        do {
+            try eventStore.save(ekEvent, span: span.ekSpan, commit: true)
+            revision += 1
+            return .success(Self.snapshot(ekEvent))
+        } catch {
+            eventStore.reset()
+            revision += 1
+            return .failure(WriteError(message: "Couldn’t save the change: \(error.localizedDescription)"))
+        }
+    }
+
+    /// Deletes from the event view; a one-sentence error on failure.
+    func deleteFromEventView(_ event: CalendarEvent, span: RecurrenceSpan) -> WriteError? {
+        if delete(event, span: span) { return nil }
+        let message = error?.message ?? "The event couldn’t be deleted."
+        error = nil
+        return WriteError(message: "Couldn’t delete the event: \(message)")
+    }
+
+    private static func fields(of event: EKEvent) -> EventFields {
+        EventFields(
+            title: event.title ?? "",
+            isAllDay: event.isAllDay,
+            start: event.startDate,
+            end: event.endDate,
+            repeatRule: event.recurrenceRules?.first.map(EventRepeat.init(rule:)),
+            alerts: EventAlerts.sorted((event.alarms ?? []).map(EventAlert.init(alarm:))),
+            calendarID: event.calendar?.calendarIdentifier ?? "",
+            location: event.location ?? "",
+            url: event.url?.absoluteString ?? "",
+            notes: event.notes ?? ""
+        )
+    }
+
+    private static func attendees(of event: EKEvent) -> [EventAttendee] {
+        guard event.hasAttendees else { return [] }
+        var result: [EventAttendee] = []
+        var seen = Set<String>()
+        func add(_ participant: EKParticipant, isOrganizer: Bool) {
+            let address = participant.url.absoluteString.replacingOccurrences(of: "mailto:", with: "", options: [.caseInsensitive, .anchored])
+            guard seen.insert(address.lowercased()).inserted else { return }
+            let name = participant.name?.nilIfBlank ?? address
+            result.append(EventAttendee(
+                id: address.lowercased(), name: name, isOrganizer: isOrganizer, isCurrentUser: participant.isCurrentUser,
+                status: isOrganizer ? "Organizer" : statusLabel(participant.participantStatus)
+            ))
+        }
+        if let organizer = event.organizer { add(organizer, isOrganizer: true) }
+        for attendee in event.attendees ?? [] { add(attendee, isOrganizer: false) }
+        return result
+    }
+
+    private static func statusLabel(_ status: EKParticipantStatus) -> String? {
+        switch status {
+        case .accepted: "Accepted"
+        case .declined: "Declined"
+        case .tentative: "Maybe"
+        case .pending: "No response"
+        case .delegated: "Delegated"
+        default: nil
+        }
+    }
+
+    /// Moves an occurrence to `timing` (which may switch it between timed and all-day), keeping
+    /// everything else. Returns the saved occurrence (its identifier changes with its start),
+    /// or nil after setting `error`.
     @discardableResult
-    func move(_ event: CalendarEvent, start: Date, end: Date, span: RecurrenceSpan = .thisEvent) -> Bool {
+    func move(_ event: CalendarEvent, to timing: EventTiming, span: RecurrenceSpan = .thisEvent) -> CalendarEvent? {
         var draft = EventDraft(event: event)
-        draft.start = start
-        draft.end = end
-        return save(draft, span: span)
+        draft.start = timing.start
+        draft.end = timing.end
+        draft.isAllDay = timing.isAllDay
+        return write(draft, span: span)
+    }
+
+    /// Creates a new event with `event`'s title, location, notes and calendar at `timing`.
+    /// Duplicate, Paste and ⌥-drag use it. Uses the default calendar when `event`'s is
+    /// read-only, or when `inDefaultCalendar` is set (a dragged invitation).
+    @discardableResult
+    func createCopy(of event: CalendarEvent, at timing: EventTiming, inDefaultCalendar: Bool = false) -> Bool {
+        var draft = EventDraft(event: event)
+        draft.original = nil
+        draft.start = timing.start
+        draft.end = timing.end
+        draft.isAllDay = timing.isAllDay
+        if inDefaultCalendar || calendar(withID: event.calendarID)?.allowsModifications != true {
+            draft.calendarID = defaultCalendarID
+        }
+        return save(draft)
     }
 
     @discardableResult
@@ -318,17 +495,43 @@ final class CalendarStore {
         }
     }
 
-    private func normalizedDates(for draft: EventDraft) -> (Date, Date) {
+    /// All-day events are written from the start of the first to the start of the last day.
+    private static func normalizedDates(isAllDay: Bool, start: Date, end: Date) -> (Date, Date) {
         let calendar = Calendar.autoupdatingCurrent
-        if draft.isAllDay {
-            let start = calendar.startOfDay(for: draft.start)
-            let end = max(start, calendar.startOfDay(for: draft.end))
-            return (start, end)
+        if isAllDay {
+            let first = calendar.startOfDay(for: start)
+            return (first, max(first, calendar.startOfDay(for: end)))
         }
-        return (draft.start, max(draft.end, draft.start))
+        return (start, max(end, start))
     }
 
-    private func saveInMemory(_ draft: EventDraft, calendarID: String, start: Date, end: Date) {
+    // MARK: In memory (previews)
+
+    private func inMemoryDetails(for event: CalendarEvent) -> EventDetails? {
+        guard let stored = inMemoryEvents.first(where: { $0.id == event.id }) else { return nil }
+        return EventDetails(
+            fields: EventFields(
+                title: stored.title, isAllDay: stored.isAllDay, start: stored.start, end: stored.end,
+                calendarID: stored.calendarID, location: stored.location ?? "", url: stored.url?.absoluteString ?? "",
+                notes: stored.notes ?? ""),
+            otherTimeZone: nil, attendees: [], isReadOnly: !stored.isEditable, canDelete: stored.isEditable,
+            needsAnswer: false, externalID: nil, isRecurring: stored.isRecurring)
+    }
+
+    private func updateInMemory(_ event: CalendarEvent, to new: EventFields) -> Result<CalendarEvent, WriteError> {
+        var draft = EventDraft(event: event)
+        draft.title = new.title
+        draft.isAllDay = new.isAllDay
+        draft.start = new.start
+        draft.end = new.end
+        draft.calendarID = new.calendarID
+        draft.location = new.location
+        draft.notes = new.notes
+        guard let saved = write(draft, span: .thisEvent) else { return .failure(WriteError(message: "Couldn’t save the change.")) }
+        return .success(saved)
+    }
+
+    private func saveInMemory(_ draft: EventDraft, calendarID: String, start: Date, end: Date) -> CalendarEvent {
         let info = calendar(withID: calendarID)
         var storedEnd = end
         if draft.isAllDay {
@@ -355,6 +558,31 @@ final class CalendarStore {
         inMemoryEvents.removeAll { $0.id == event.id }
         inMemoryEvents.append(event)
         revision += 1
+        return event
+    }
+}
+
+// MARK: Today
+
+extension CalendarStore {
+    /// Like `events(in:)`, with the URLs of each event's organizer and attendees (usually
+    /// `mailto:`). For the Today view.
+    func eventsWithParticipants(
+        in interval: DateInterval
+    ) -> [(event: CalendarEvent, participants: [(url: URL, isCurrentUser: Bool)])] {
+        guard access == .granted else { return [] }
+        guard let eventStore else { return events(in: interval).map { ($0, []) } }
+        let calendars = eventStore.calendars(for: .event).filter { isVisible($0.calendarIdentifier) }
+        guard !calendars.isEmpty else { return [] }
+        let predicate = eventStore.predicateForEvents(
+            withStart: interval.start, end: interval.end, calendars: calendars
+        )
+        return eventStore.events(matching: predicate)
+            .sorted { $0.startDate < $1.startDate }
+            .map { event in
+                let people = [event.organizer].compactMap(\.self) + (event.attendees ?? [])
+                return (Self.snapshot(event), people.map { ($0.url, $0.isCurrentUser) })
+            }
     }
 }
 
@@ -363,6 +591,81 @@ private extension RecurrenceSpan {
         switch self {
         case .thisEvent: .thisEvent
         case .futureEvents: .futureEvents
+        }
+    }
+}
+
+// MARK: EventKit ↔ plain values
+
+private extension EventRepeat {
+    init(rule: EKRecurrenceRule) {
+        let frequency: Frequency = switch rule.frequency {
+        case .daily: .daily
+        case .weekly: .weekly
+        case .monthly: .monthly
+        case .yearly: .yearly
+        @unknown default: .daily
+        }
+        let end: End = if let recurrenceEnd = rule.recurrenceEnd {
+            if let date = recurrenceEnd.endDate { .on(date) } else { .after(max(1, recurrenceEnd.occurrenceCount)) }
+        } else {
+            .never
+        }
+        self.init(
+            frequency: frequency,
+            interval: max(1, rule.interval),
+            days: (rule.daysOfTheWeek ?? []).map { Day(weekday: $0.dayOfTheWeek.rawValue, ordinal: $0.weekNumber) },
+            monthDays: (rule.daysOfTheMonth ?? []).map(\.intValue),
+            months: (rule.monthsOfTheYear ?? []).map(\.intValue),
+            setPositions: (rule.setPositions ?? []).map(\.intValue),
+            end: end
+        )
+    }
+}
+
+private extension EKRecurrenceRule {
+    convenience init(rule: EventRepeat) {
+        let frequency: EKRecurrenceFrequency = switch rule.frequency {
+        case .daily: .daily
+        case .weekly: .weekly
+        case .monthly: .monthly
+        case .yearly: .yearly
+        }
+        let days = rule.days.compactMap { day -> EKRecurrenceDayOfWeek? in
+            guard let weekday = EKWeekday(rawValue: day.weekday) else { return nil }
+            return EKRecurrenceDayOfWeek(weekday, weekNumber: day.ordinal)
+        }
+        let end: EKRecurrenceEnd? = switch rule.end {
+        case .never: nil
+        case .on(let date): EKRecurrenceEnd(end: date)
+        case .after(let count): EKRecurrenceEnd(occurrenceCount: count)
+        }
+        self.init(
+            recurrenceWith: frequency, interval: max(1, rule.interval),
+            daysOfTheWeek: days.isEmpty ? nil : days,
+            daysOfTheMonth: rule.monthDays.isEmpty ? nil : rule.monthDays.map { NSNumber(value: $0) },
+            monthsOfTheYear: rule.months.isEmpty ? nil : rule.months.map { NSNumber(value: $0) },
+            weeksOfTheYear: nil, daysOfTheYear: nil,
+            setPositions: rule.setPositions.isEmpty ? nil : rule.setPositions.map { NSNumber(value: $0) },
+            end: end)
+    }
+}
+
+private extension EventAlert {
+    init(alarm: EKAlarm) {
+        if let date = alarm.absoluteDate {
+            self = .absolute(date)
+        } else {
+            self = .relative(alarm.relativeOffset)
+        }
+    }
+}
+
+private extension EKAlarm {
+    convenience init(alert: EventAlert) {
+        switch alert {
+        case .relative(let offset): self.init(relativeOffset: offset)
+        case .absolute(let date): self.init(absoluteDate: date)
         }
     }
 }
