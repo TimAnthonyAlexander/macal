@@ -1,0 +1,6 @@
+credentials/
+credentials/**
+xcuserdata/
+.build/
+.swiftpm/
+.DS_Store
