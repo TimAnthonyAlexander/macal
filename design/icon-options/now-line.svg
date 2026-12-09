@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <rect id="sq" x="100" y="100" width="824" height="824" rx="185"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E9E6E0"/>
+    </linearGradient>
+    <linearGradient id="redline" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#F0473A"/>
+      <stop offset="1" stop-color="#E23B30"/>
+    </linearGradient>
+    <filter id="iconShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+    <filter id="soft" x="-10%" y="-30%" width="120%" height="170%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#5A4A3A" flood-opacity="0.16"/>
+    </filter>
+    <filter id="glow" x="-10%" y="-200%" width="120%" height="500%">
+      <feDropShadow dx="0" dy="2" stdDeviation="6" flood-color="#E23B30" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="clip"><use href="#sq"/></clipPath>
+  </defs>
+
+  <use href="#sq" fill="url(#bg)" filter="url(#iconShadow)"/>
+
+  <g clip-path="url(#clip)">
+    <!-- mail: what already arrived -->
+    <g filter="url(#soft)">
+      <circle cx="252" cy="262" r="44" fill="#C9744E"/>
+      <circle cx="252" cy="386" r="44" fill="#5E7F6B"/>
+    </g>
+    <rect x="320" y="234" width="250" height="26" rx="13" fill="#2A2724"/>
+    <rect x="320" y="276" width="440" height="20" rx="10" fill="#BDB6AC"/>
+    <rect x="320" y="358" width="196" height="26" rx="13" fill="#2A2724"/>
+    <rect x="320" y="400" width="384" height="20" rx="10" fill="#BDB6AC"/>
+    <circle cx="790" cy="247" r="12" fill="#3C78D8"/>
+
+    <!-- now -->
+    <g filter="url(#glow)">
+      <rect x="208" y="500" width="616" height="10" rx="5" fill="url(#redline)"/>
+      <circle cx="208" cy="505" r="20" fill="url(#redline)"/>
+    </g>
+
+    <!-- calendar: what is still coming -->
+    <g filter="url(#soft)">
+      <rect x="208" y="566" width="616" height="118" rx="22" fill="#DCE7F6"/>
+      <rect x="208" y="712" width="616" height="118" rx="22" fill="#F4E4C9"/>
+    </g>
+    <path d="M230,566 a22 22 0 0 0 -22 22 v74 a22 22 0 0 0 22 22 h4 v-118 z" fill="#3C78D8"/>
+    <rect x="262" y="596" width="232" height="24" rx="12" fill="#244B86"/>
+    <rect x="262" y="636" width="140" height="18" rx="9" fill="#244B86" opacity="0.45"/>
+    <path d="M230,712 a22 22 0 0 0 -22 22 v74 a22 22 0 0 0 22 22 h4 v-118 z" fill="#D9962E"/>
+    <rect x="262" y="742" width="276" height="24" rx="12" fill="#7A5214"/>
+    <rect x="262" y="782" width="120" height="18" rx="9" fill="#7A5214" opacity="0.45"/>
+  </g>
+</svg>
