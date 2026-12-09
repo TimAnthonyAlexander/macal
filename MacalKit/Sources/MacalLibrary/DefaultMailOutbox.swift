@@ -97,7 +97,7 @@ public final class MailOutboxWarnings: Sendable {
 /// Sent copy: after an SMTP send the raw message is APPENDed with \Seen to the account's
 /// Sent folder, except on Gmail (which files sent mail itself). Graph saves to Sent Items
 /// itself. A failed APPEND does not fail the send; it is reported on `warnings`.
-public final class DefaultMailOutbox: MailOutbox {
+public final class DefaultMailOutbox: MailOutbox, MailSendTransportSettings {
     public let warnings: MailOutboxWarnings
 
     private let accounts: any AccountRepository
@@ -186,6 +186,15 @@ public final class DefaultMailOutbox: MailOutbox {
             rawMessage: built.raw, from: built.envelopeFrom, recipients: built.recipients,
             account: account, credential: credential
         )
+    }
+
+    public func sendsThroughMicrosoftGraph(accountID: UUID) async -> Bool {
+        await usesGraph(accountID)
+    }
+
+    public func setSendsThroughMicrosoftGraph(accountID: UUID) async throws {
+        try await store.setSendTransport(.microsoftGraph, accountID: accountID)
+        graphAccounts.withLock { _ = $0.insert(accountID) }
     }
 
     private func usesGraph(_ accountID: UUID) async -> Bool {

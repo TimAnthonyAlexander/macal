@@ -37,6 +37,8 @@ struct AccountsSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var selectedID: UUID?
     @State private var isAdding = false
+    @State private var isExporting = false
+    @State private var importRequest: AccountFileRequest?
     @State private var pendingRemoval: MailAccount?
     @State private var removalError: String?
 
@@ -83,6 +85,20 @@ struct AccountsSettingsView: View {
                     .disabled(selectedAccount == nil)
                     .accessibilityLabel("Remove Account")
                     .help("Remove Account")
+                    Divider().frame(height: 14)
+                    Menu {
+                        Button("Export Accounts…") { isExporting = true }
+                            .disabled(model.accounts.isEmpty)
+                        Button("Import Accounts…") { importRequest = AccountFileRequest.choose() }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .frame(width: 28, height: 20)
+                    .accessibilityLabel("Export or Import Accounts")
+                    .help("Export or Import Accounts")
                     Spacer()
                 }
                 .buttonStyle(.borderless)
@@ -105,6 +121,12 @@ struct AccountsSettingsView: View {
         }
         .sheet(isPresented: $isAdding) {
             AddAccountSheet()
+        }
+        .sheet(isPresented: $isExporting) {
+            ExportAccountsSheet()
+        }
+        .sheet(item: $importRequest) { request in
+            ImportAccountsFileSheet(request: request)
         }
         .confirmationDialog(
             "Remove “\(pendingRemoval?.displayName ?? "")”?",

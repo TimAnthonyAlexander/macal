@@ -54,6 +54,12 @@ not sandboxed.
 - Sending: SMTP; Microsoft accounts fall back to Microsoft Graph `sendMail` when SMTP
   auth is refused. Gmail and Graph file sent mail themselves; others get an APPEND to Sent.
 - Calendar is app-side only, on EventKit (`Macal/Calendar/CalendarStore.swift`).
+- Account export/import (Settings › Accounts): file format and import rules in
+  `MacalAccounts/AccountTransfer.swift`, sheets in `Macal/Accounts/AccountTransferViews.swift`,
+  UTI `de.timanthonyalexander.macal.accounts` in `Macal/Macal-Info.plist` (`INFOPLIST_FILE`).
+  A `.macalaccounts` file is a JSON envelope `{format: "macal-accounts", version: 1, kdf:
+  {PBKDF2-SHA256, iterations ≥ 600000, salt}, sealed}`; `sealed` is AES-GCM over the accounts,
+  their credentials and Graph send transport. Import adds without a server check.
 
 ## Rules
 
@@ -62,7 +68,9 @@ not sandboxed.
 - Never expunge without an explicit UID set (`UID EXPUNGE`); never a bare EXPUNGE.
 - Live write tests act only inside folders they create (`Macal-Test-<UUID>`) and
   clean them up, even on failure. Tests never send real mail.
-- Secrets go to the Keychain, never to `accounts.json`, the database or logs.
+- Secrets go to the Keychain, never to `accounts.json`, the database or logs. The only
+  exception is an account export file, encrypted, and only ever written where the user
+  chooses in the save panel.
 - `credentials/` is gitignored and holds real passwords. Never commit, print or copy it.
 - Tests use the fake IMAP/SMTP servers and temporary stores. Never point a test at
   `~/Library/Application Support/Macal/`. The only tests that touch the real Keychain

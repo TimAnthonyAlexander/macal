@@ -49,7 +49,10 @@ availability and Today.
 
 App icon, "Add your mail account", "Mail and calendar, together.", one field
 "Email Address", button "Continue". (Cleanism bans "Welcome to…" headlines.) Under the field a text link
-"Import from This Mac" opens step 1b.
+"Import from This Mac" opens step 1b. Next to it a second quiet text link, "Import from
+Another Mac", opens the file import from Settings › Accounts (open panel for a
+`.macalaccounts` file, passphrase, account list; `Accounts/AccountTransferViews.swift`).
+Imported accounts go to step 3.
 
 ### 1b. Import from This Mac
 

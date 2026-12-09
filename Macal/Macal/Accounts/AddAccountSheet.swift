@@ -73,10 +73,7 @@ extension AppModel {
     /// Returns the verifier's warning when the account was saved with sending unverified.
     @discardableResult
     func verifyAndAdd(_ account: MailAccount, credential: Credential) async throws -> String? {
-        if accounts.contains(where: {
-            $0.emailAddress.caseInsensitiveCompare(account.emailAddress) == .orderedSame
-                && $0.imap.host.caseInsensitiveCompare(account.imap.host) == .orderedSame
-        }) {
+        if AccountTransfer.isAlreadyPresent(account, in: accounts) {
             throw DuplicateAccountError(email: account.emailAddress)
         }
         let warning = try await AccountVerifier.verify(account, credential: credential)

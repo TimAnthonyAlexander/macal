@@ -5,6 +5,8 @@ A native Swift mail and calendar app for macOS.
 - Mail over IMAP and SMTP, with a local store for offline reading and fast lists
 - Microsoft accounts through OAuth, sending through Microsoft Graph
 - Account import from macOS Internet Accounts
+- Export and import accounts with their passwords and sign-ins to move Macal to another
+  Mac, in a passphrase-encrypted `.macalaccounts` file
 - Compose with rich text, address suggestions and Undo Send
 - Instant search (⌥⌘F) over a local full-text index, with `from:`, `to:`, `subject:`,
   `has:attachment`, `is:unread`, `is:flagged`, `before:`, `after:`, and an "On Server"
@@ -43,7 +45,7 @@ A native Swift mail and calendar app for macOS.
 | `MacalIMAP` | IMAP client on swift-nio-imap |
 | `MacalSMTP` | SMTP client, implicit TLS and STARTTLS |
 | `MacalAuth` | Keychain credentials, Microsoft OAuth, Graph sending |
-| `MacalAccounts` | Account repository, Internet Accounts import |
+| `MacalAccounts` | Account repository, Internet Accounts import, the encrypted account export file |
 | `MacalLibrary` | GRDB mail store, sync engine, mail actions, outbox, invitation answers |
 | `MacalPalette` | Command palette fuzzy matching, recent-use ranking, date queries |
 | `MacalAvailability` | Free slots from busy time, availability lines, dates detected in message text |

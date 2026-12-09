@@ -46,6 +46,15 @@ public protocol MailOutbox: Sendable {
     func deleteDraft(_ handle: DraftHandle) async throws
 }
 
+/// The send transport the outbox learned per account: Microsoft accounts whose SMTP sign-in
+/// was refused send through Microsoft Graph from then on. Read and set by account export and
+/// import so a moved account keeps it.
+public protocol MailSendTransportSettings: Sendable {
+    func sendsThroughMicrosoftGraph(accountID: UUID) async -> Bool
+    /// Records that the account sends through Microsoft Graph.
+    func setSendsThroughMicrosoftGraph(accountID: UUID) async throws
+}
+
 /// Where a saved draft lives on the server.
 public struct DraftHandle: Sendable, Hashable, Codable {
     public var accountID: UUID
