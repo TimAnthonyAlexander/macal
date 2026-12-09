@@ -63,9 +63,11 @@ struct SyncEngineTests {
             h.server.addFolder(makeFolder(gmail.id, "Sparse"))
             h.server.addFolder(makeFolder(gmail.id, "Small", role: .sent))
             h.server.addFolder(makeFolder(gmail.id, "[Gmail]", selectable: false))
-            h.server.addMessages(gmail.id, "INBOX", count: 500)
-            h.server.addMessages(gmail.id, "Sparse", uids: (1...400).map { UInt32($0) * 37 })
+            // Read, so no unread message below the window is cached on top of the page.
+            h.server.addMessages(gmail.id, "INBOX", count: 500, flags: .seen)
+            h.server.addMessages(gmail.id, "Sparse", uids: (1...400).map { UInt32($0) * 37 }, flags: .seen)
             h.server.addMessages(gmail.id, "Small", count: 12)
+            h.server.setFlags(gmail.id, "INBOX", uid: 500, [])
 
             await h.engine.syncNow(accountID: gmail.id)
 
@@ -74,7 +76,7 @@ struct SyncEngineTests {
             #expect(inbox.highestSyncedUID == 500)
             #expect(inbox.lowestSyncedUID == 301)
             #expect(inbox.uidNext == 501)
-            #expect(inbox.unseenCount == 500)
+            #expect(inbox.unseenCount == 1)
 
             let sparse = try await h.uids(gmail, "Sparse")
             #expect(sparse == (201...400).map { UInt32($0) * 37 })
@@ -190,7 +192,7 @@ struct SyncEngineTests {
     @Test func loadOlderFetchesNextPageBelowWindow() async throws {
         try await withHarness(pageSize: 50) { h in
             h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
-            h.server.addMessages(gmail.id, "INBOX", count: 120)
+            h.server.addMessages(gmail.id, "INBOX", count: 120, flags: .seen)
             await h.engine.syncNow(accountID: gmail.id)
             let firstPage = try await h.uids(gmail, "INBOX")
             #expect(firstPage == Array(71...120))
@@ -218,6 +220,158 @@ struct SyncEngineTests {
             await h.engine.syncNow(accountID: gmail.id)
             let afterDeletion = try await h.uids(gmail, "INBOX")
             #expect(afterDeletion.count == 119)
+        }
+    }
+
+    // MARK: - Unread below the window
+
+    /// 218 messages, the newest 200 read, the 18 oldest unread: all 18 end up cached.
+    private func seedJunk(_ h: Harness) {
+        h.server.addFolder(makeFolder(gmail.id, "Junk", role: .junk))
+        h.server.addMessages(gmail.id, "Junk", count: 18)
+        h.server.addMessages(gmail.id, "Junk", count: 200, flags: .seen)
+    }
+
+    private func unread(_ h: Harness, _ path: String) async throws -> [UInt32] {
+        try await h.messages(gmail, path).filter { !$0.flags.contains(.seen) }.map(\.uid).sorted()
+    }
+
+    @Test func unreadBelowWindowIsCached() async throws {
+        try await withHarness { h in
+            seedJunk(h)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            let folder = try await h.folder(gmail, "Junk")
+            #expect(folder.unseenCount == 18)
+            #expect(folder.lowestSyncedUID == 19)
+            #expect(folder.highestSyncedUID == 218)
+            #expect(try await unread(h, "Junk") == Array(1...18))
+            #expect(try await h.uids(gmail, "Junk") == Array(1...218))
+
+            let library = GRDBMailLibrary(store: h.store, accounts: h.accounts, sessionPool: h.engine.sessionPool)
+            let listed = await firstValue(of: library.messages(folderID: makeFolder(gmail.id, "Junk").id, limit: 1_000)) { _ in true }
+            #expect(Set(listed?.filter { !$0.flags.contains(.seen) }.map(\.uid) ?? []) == Set(1...18))
+
+            // Nothing missing any more: the next sync does not search or fetch summaries.
+            h.server.state.withLock { $0.fetchedRanges.removeAll(); $0.unseenSearchCount = 0 }
+            await h.engine.syncNow(accountID: gmail.id)
+            #expect(h.server.state.withLock { $0.unseenSearchCount } == 0)
+            #expect(h.server.state.withLock { $0.fetchedRanges.isEmpty })
+        }
+    }
+
+    @Test func unreadBelowWindowReadElsewhereBecomesRead() async throws {
+        try await withHarness { h in
+            seedJunk(h)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            h.server.setFlags(gmail.id, "Junk", uid: 3, [.seen, .flagged])
+            h.server.setFlags(gmail.id, "Junk", uid: 10, .seen)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            let messages = try await h.messages(gmail, "Junk")
+            #expect(messages.first { $0.uid == 3 }?.flags == [.seen, .flagged])
+            #expect(messages.first { $0.uid == 10 }?.flags == .seen)
+            #expect(try await unread(h, "Junk") == Array(1...18).filter { $0 != 3 && $0 != 10 })
+            #expect(try await h.folder(gmail, "Junk").unseenCount == 16)
+            // Still read-only rows outside the window; the window bound did not move.
+            #expect(try await h.folder(gmail, "Junk").lowestSyncedUID == 19)
+        }
+    }
+
+    @Test func deletedUnreadBelowWindowDisappears() async throws {
+        try await withHarness { h in
+            seedJunk(h)
+            await h.engine.syncNow(accountID: gmail.id)
+            let row = try #require(try await h.messages(gmail, "Junk").first { $0.uid == 5 })
+            try await h.store.storeRawBody(rawMessage(subject: "s", body: "b"), for: row)
+
+            h.server.deleteMessages(gmail.id, "Junk", uids: [5, 6])
+            await h.engine.syncNow(accountID: gmail.id)
+
+            #expect(try await unread(h, "Junk") == Array(1...18).filter { $0 != 5 && $0 != 6 })
+            #expect(try await h.uids(gmail, "Junk").count == 216)
+            #expect(try h.store.bodyFileNames().isEmpty)
+        }
+    }
+
+    @Test func unreadMarkedUnreadElsewhereBelowWindowIsCached() async throws {
+        try await withHarness { h in
+            seedJunk(h)
+            h.server.addMessages(gmail.id, "Junk", count: 1, flags: .seen)  // 219
+            await h.engine.syncNow(accountID: gmail.id)
+            let folder = try await h.folder(gmail, "Junk")
+            #expect(folder.lowestSyncedUID == 20)
+            let before = try await h.uids(gmail, "Junk")
+            #expect(before == Array(1...18) + Array(20...219))
+
+            h.server.setFlags(gmail.id, "Junk", uid: 19, [])
+            await h.engine.syncNow(accountID: gmail.id)
+            let after = try await unread(h, "Junk")
+            #expect(after == Array(1...19))
+        }
+    }
+
+    @Test func loadOlderPagesCorrectlyOverSparseUnreadRows() async throws {
+        try await withHarness(pageSize: 50) { h in
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addMessages(gmail.id, "INBOX", count: 120, flags: .seen)
+            h.server.setFlags(gmail.id, "INBOX", uid: 5, [])
+            h.server.setFlags(gmail.id, "INBOX", uid: 30, [.flagged])
+            await h.engine.syncNow(accountID: gmail.id)
+            let first = try await h.uids(gmail, "INBOX")
+            let firstLowest = try await h.folder(gmail, "INBOX").lowestSyncedUID
+            #expect(first == [5, 30] + Array(71...120))
+            #expect(firstLowest == 71)
+
+            let folderID = makeFolder(gmail.id, "INBOX").id
+            await h.engine.loadOlder(folderID: folderID)
+            let second = try await h.uids(gmail, "INBOX")
+            let secondLowest = try await h.folder(gmail, "INBOX").lowestSyncedUID
+            let flagged = try await h.messages(gmail, "INBOX").first { $0.uid == 30 }
+            #expect(second == [5] + Array(21...120))
+            #expect(secondLowest == 21)
+            #expect(flagged?.flags == [.flagged])
+
+            await h.engine.loadOlder(folderID: folderID)
+            let last = try await h.uids(gmail, "INBOX")
+            let lastLowest = try await h.folder(gmail, "INBOX").lowestSyncedUID
+            #expect(last == Array(1...120))
+            #expect(lastLowest == 1)
+
+            h.server.state.withLock { $0.fetchedRanges.removeAll() }
+            await h.engine.loadOlder(folderID: folderID)
+            #expect(h.server.state.withLock { $0.fetchedRanges.isEmpty })
+        }
+    }
+
+    @Test func unreadBelowWindowIsCapped() async throws {
+        try await withHarness { h in
+            let limit = FolderSyncer.belowWindowLimit
+            let total = limit + 300
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addMessages(gmail.id, "INBOX", count: total)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            // Window: the newest 200. Below it: the newest `limit` of the other unread.
+            let windowLow = UInt32(total - 199)
+            let capLow = windowLow - UInt32(limit)
+            #expect(try await h.folder(gmail, "INBOX").lowestSyncedUID == windowLow)
+            #expect(try await h.uids(gmail, "INBOX") == Array(capLow...UInt32(total)))
+            #expect(try await h.folder(gmail, "INBOX").unseenCount == total)
+
+            // At the cap the UNSEEN search is skipped.
+            h.server.state.withLock { $0.unseenSearchCount = 0 }
+            await h.engine.syncNow(accountID: gmail.id)
+            #expect(h.server.state.withLock { $0.unseenSearchCount } == 0)
+
+            // One below the window read elsewhere: room for one more unread, the read row goes.
+            h.server.setFlags(gmail.id, "INBOX", uid: windowLow - 1, .seen)
+            await h.engine.syncNow(accountID: gmail.id)
+            #expect(h.server.state.withLock { $0.unseenSearchCount } == 1)
+            let below = try await h.uids(gmail, "INBOX").filter { $0 < windowLow }
+            #expect(below.count == limit)
+            #expect(below == Array((capLow - 1)...(windowLow - 2)))
         }
     }
 

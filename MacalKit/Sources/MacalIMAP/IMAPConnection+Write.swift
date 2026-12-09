@@ -255,6 +255,10 @@ public final class IMAPWriteConnection: IMAPWriteSession {
         try await connection.fetchFlags(in: folderPath, uids: uids)
     }
 
+    public func searchUnseen(in folderPath: String) async throws -> [UInt32] {
+        try await connection.searchUnseen(in: folderPath)
+    }
+
     public func fetchRawMessage(in folderPath: String, uid: UInt32) async throws -> Data {
         try await connection.fetchRawMessage(in: folderPath, uid: uid)
     }

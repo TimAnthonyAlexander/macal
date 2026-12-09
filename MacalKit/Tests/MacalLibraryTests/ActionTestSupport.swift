@@ -81,6 +81,7 @@ struct FakeWriteSession: IMAPWriteSession {
 
     func fetchSummaries(in folderPath: String, uids: ClosedRange<UInt32>) async throws -> [MessageSummary] { [] }
     func fetchFlags(in folderPath: String, uids: ClosedRange<UInt32>) async throws -> [UInt32: MessageFlags] { [:] }
+    func searchUnseen(in folderPath: String) async throws -> [UInt32] { [] }
 
     func fetchRawMessage(in folderPath: String, uid: UInt32) async throws -> Data {
         throw IMAPError.commandFailed(command: "UID FETCH", message: "not in the fake")

@@ -137,6 +137,8 @@ final class FakeIMAPServer: IMAPSessionFactory {
         var fetchedRanges: [(UUID, String, ClosedRange<UInt32>)] = []
         /// Ranges passed to `fetchFlags`.
         var flagRanges: [(UUID, String, ClosedRange<UInt32>)] = []
+        /// Calls of `searchUnseen`.
+        var unseenSearchCount = 0
         /// Sessions with a generation below this fail with `connectionClosed`.
         var minimumLiveGeneration: [UUID: Int] = [:]
     }
@@ -151,12 +153,15 @@ final class FakeIMAPServer: IMAPSessionFactory {
 
     /// Appends messages with the next UIDs (or `uids` if given). Returns the UIDs used.
     @discardableResult
-    func addMessages(_ accountID: UUID, _ path: String, count: Int = 1, uids: [UInt32]? = nil, raw: Data? = nil) -> [UInt32] {
+    func addMessages(
+        _ accountID: UUID, _ path: String, count: Int = 1, uids: [UInt32]? = nil, raw: Data? = nil,
+        flags: MessageFlags = []
+    ) -> [UInt32] {
         state.withLock { state in
             guard var folder = state.folders[accountID]?[path] else { return [] }
             let assigned = uids ?? (0..<count).map { folder.uidNext + UInt32($0) }
             for uid in assigned {
-                folder.messages[uid] = makeSummary(accountID, path, uidValidity: folder.uidValidity, uid: uid)
+                folder.messages[uid] = makeSummary(accountID, path, uidValidity: folder.uidValidity, uid: uid, flags: flags)
                 if let raw { folder.raw[uid] = raw }
                 folder.uidNext = max(folder.uidNext, uid + 1)
             }
@@ -258,6 +263,12 @@ struct FakeSession: IMAPSession {
         let folder = try folder(folderPath)
         server.state.withLock { $0.flagRanges.append((accountID, folderPath, uids)) }
         return folder.messages.filter { uids.contains($0.key) }.mapValues(\.flags)
+    }
+
+    func searchUnseen(in folderPath: String) async throws -> [UInt32] {
+        let folder = try folder(folderPath)
+        server.state.withLock { $0.unseenSearchCount += 1 }
+        return folder.messages.values.filter { !$0.flags.contains(.seen) }.map(\.uid).sorted()
     }
 
     func fetchRawMessage(in folderPath: String, uid: UInt32) async throws -> Data {

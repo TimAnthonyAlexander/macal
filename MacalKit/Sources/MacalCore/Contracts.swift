@@ -28,6 +28,9 @@ public protocol IMAPSession: Sendable {
     /// The keys are exactly the UIDs in `uids` that still exist. A range past UIDNEXT yields an
     /// empty result, not an error.
     func fetchFlags(in folderPath: String, uids: ClosedRange<UInt32>) async throws -> [UInt32: MessageFlags]
+    /// The UIDs of every message in the folder without \Seen (UID SEARCH UNSEEN after EXAMINE),
+    /// ascending.
+    func searchUnseen(in folderPath: String) async throws -> [UInt32]
     /// The full raw message (BODY.PEEK[]), so reading never sets \Seen implicitly.
     func fetchRawMessage(in folderPath: String, uid: UInt32) async throws -> Data
     func logout() async

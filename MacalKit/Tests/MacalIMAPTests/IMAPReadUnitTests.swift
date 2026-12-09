@@ -95,6 +95,75 @@ import Testing
         }
     }
 
+    // MARK: - searchUnseen and UID sets
+
+    @Test func searchUnseenExaminesAndParsesAscending() async throws {
+        let behavior = FakeIMAPServer.Behavior(capabilities: Self.caps) { command in
+            guard command.hasPrefix("UID SEARCH") else { return nil }
+            return ["* SEARCH 42 7 1000 3", "OK done"]
+        }
+        try await withServer(behavior) { server, connection in
+            let unseen = try await connection.searchUnseen(in: "Junk")
+            #expect(unseen == [3, 7, 42, 1_000])
+            #expect(server.sessionCommands == ["EXAMINE \"Junk\"", "UID SEARCH UNSEEN"])
+        }
+    }
+
+    @Test func searchUnseenWithNoHitsIsEmpty() async throws {
+        let behavior = FakeIMAPServer.Behavior(capabilities: Self.caps) { command in
+            guard command.hasPrefix("UID SEARCH") else { return nil }
+            return ["* SEARCH", "OK done"]
+        }
+        try await withServer(behavior) { _, connection in
+            let unseen = try await connection.searchUnseen(in: "INBOX")
+            #expect(unseen.isEmpty)
+        }
+    }
+
+    @Test func uidSetFetchesCollapseRunsAndKeepOnlyRequestedUIDs() async throws {
+        let behavior = FakeIMAPServer.Behavior(capabilities: Self.caps) { command in
+            guard command.hasPrefix("UID FETCH"), let set = command.split(separator: " ").dropFirst(2).first else {
+                return nil
+            }
+            // Unsolicited UID 50 must not come back.
+            let lines = (Self.uids(inSet: set) + [50]).enumerated().map { index, uid in
+                "* \(index + 1) FETCH (UID \(uid) FLAGS (\(uid == 7 ? "\\Seen" : "")))"
+            }
+            return lines + ["OK done"]
+        }
+        try await withServer(behavior) { server, connection in
+            let flags = try await connection.fetchFlags(in: "INBOX", uidSet: [9, 1, 2, 3, 7, 0, 2])
+            #expect(flags == [1: [], 2: [], 3: [], 7: .seen, 9: []])
+            let summaries = try await connection.fetchSummaries(in: "INBOX", uidSet: [9, 3, 2])
+            #expect(summaries.map(\.uid) == [2, 3, 9])
+            #expect(summaries.allSatisfy { $0.uidValidity == 7 })
+            #expect(try await connection.fetchSummaries(in: "INBOX", uidSet: [0]).isEmpty)
+            #expect(server.sessionCommands == [
+                "EXAMINE \"INBOX\"",
+                "UID FETCH 1:3,7,9 (UID FLAGS)",
+                "UID FETCH 2:3,9 (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE BODYSTRUCTURE)",
+            ])
+        }
+    }
+
+    @Test func uidSetFetchesAreChunked() async throws {
+        let wanted = (1...1_200).map { UInt32($0 * 3) }
+        let behavior = FakeIMAPServer.Behavior(capabilities: Self.caps) { command in
+            guard command.hasPrefix("UID FETCH"), let set = command.split(separator: " ").dropFirst(2).first else {
+                return nil
+            }
+            let lines = Self.uids(inSet: set).enumerated().map { index, uid in "* \(index + 1) FETCH (UID \(uid) FLAGS ())" }
+            return lines + ["OK done"]
+        }
+        try await withServer(behavior) { server, connection in
+            let flags = try await connection.fetchFlags(in: "INBOX", uidSet: wanted)
+            #expect(Set(flags.keys) == Set(wanted))
+            let fetches = server.sessionCommands.filter { $0.hasPrefix("UID FETCH") }
+            #expect(fetches.count == 3)
+            #expect(!server.sessionCommands.contains { $0.hasPrefix("UID SEARCH") })
+        }
+    }
+
     // MARK: - Large literals
 
     /// A syntactically plain message of at least `size` bytes.

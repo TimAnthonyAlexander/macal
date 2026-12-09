@@ -313,43 +313,27 @@ public actor IMAPConnection: IMAPSession {
     public func fetchSummaries(in folderPath: String, uids: ClosedRange<UInt32>) async throws -> [MessageSummary] {
         try await serialized {
             let uidValidity = try await examine(folderPath)
-            var summaries: [MessageSummary] = []
-            for ranges in try await fetchChunks(uids) {
-                let reply = try await sendOK(
-                    .uidFetch(
-                        Self.uidSet(ranges),
-                        [.uid, .flags, .internalDate, .rfc822Size, .envelope, .bodyStructure(extensions: true)],
-                        []
-                    ),
-                    name: "UID FETCH"
-                )
-                for message in FetchAssembler.messages(from: reply.responses) {
-                    guard let uid = message.uid, uids.contains(uid),
-                          let summary = message.summary(accountID: accountID, folderPath: folderPath, uidValidity: uidValidity)
-                    else { continue }
-                    summaries.append(summary)
-                }
-            }
-            var byUID: [UInt32: MessageSummary] = [:]
-            for summary in summaries { byUID[summary.uid] = summary }
-            return byUID.values.sorted { $0.uid < $1.uid }
+            return try await fetchSummaryChunks(
+                try await fetchChunks(uids), in: folderPath, uidValidity: uidValidity, wanted: uids.contains)
         }
     }
 
     public func fetchFlags(in folderPath: String, uids: ClosedRange<UInt32>) async throws -> [UInt32: MessageFlags] {
         try await serialized {
             _ = try await examine(folderPath)
-            var flags: [UInt32: MessageFlags] = [:]
-            for ranges in try await fetchChunks(uids) {
-                let reply = try await sendOK(.uidFetch(Self.uidSet(ranges), [.uid, .flags], []), name: "UID FETCH")
-                for message in FetchAssembler.messages(from: reply.responses) {
-                    // Servers may add unsolicited FETCH responses for other messages; keep only
-                    // the requested UIDs that came with their flags.
-                    guard let uid = message.uid, uids.contains(uid), message.hasFlags else { continue }
-                    flags[uid] = MessageMapping.flags(message.flags)
-                }
+            return try await fetchFlagChunks(try await fetchChunks(uids), wanted: uids.contains)
+        }
+    }
+
+    public func searchUnseen(in folderPath: String) async throws -> [UInt32] {
+        try await serialized {
+            _ = try await examine(folderPath)
+            let reply = try await sendOK(.uidSearch(key: .unseen), name: "UID SEARCH")
+            var result = Set<UInt32>()
+            for case .untagged(.mailboxData(.search(let identifiers, _))) in reply.responses {
+                for identifier in identifiers { result.insert(identifier.rawValue) }
             }
-            return flags
+            return result.sorted()
         }
     }
 
@@ -441,6 +425,50 @@ public actor IMAPConnection: IMAPSession {
         return stride(from: 0, to: existing.count, by: Self.fetchChunkSize).map { start in
             Self.ranges(from: existing[start..<min(start + Self.fetchChunkSize, existing.count)])
         }
+    }
+
+    /// One UID FETCH of the summary items per chunk. Keeps only UIDs for which `wanted` is true
+    /// (servers may add unsolicited FETCH responses). Ascending by UID, one summary per UID.
+    func fetchSummaryChunks(
+        _ chunks: [[ClosedRange<UInt32>]], in folderPath: String, uidValidity: UInt32,
+        wanted: (UInt32) -> Bool
+    ) async throws -> [MessageSummary] {
+        var byUID: [UInt32: MessageSummary] = [:]
+        for ranges in chunks {
+            let reply = try await sendOK(
+                .uidFetch(
+                    Self.uidSet(ranges),
+                    [.uid, .flags, .internalDate, .rfc822Size, .envelope, .bodyStructure(extensions: true)],
+                    []
+                ),
+                name: "UID FETCH"
+            )
+            for message in FetchAssembler.messages(from: reply.responses) {
+                guard let uid = message.uid, wanted(uid),
+                      let summary = message.summary(accountID: accountID, folderPath: folderPath, uidValidity: uidValidity)
+                else { continue }
+                byUID[uid] = summary
+            }
+        }
+        return byUID.values.sorted { $0.uid < $1.uid }
+    }
+
+    /// One UID FETCH FLAGS per chunk. Keeps only UIDs for which `wanted` is true and that came
+    /// with their flags.
+    func fetchFlagChunks(
+        _ chunks: [[ClosedRange<UInt32>]], wanted: (UInt32) -> Bool
+    ) async throws -> [UInt32: MessageFlags] {
+        var flags: [UInt32: MessageFlags] = [:]
+        for ranges in chunks {
+            let reply = try await sendOK(.uidFetch(Self.uidSet(ranges), [.uid, .flags], []), name: "UID FETCH")
+            for message in FetchAssembler.messages(from: reply.responses) {
+                // Servers may add unsolicited FETCH responses for other messages; keep only
+                // the requested UIDs that came with their flags.
+                guard let uid = message.uid, wanted(uid), message.hasFlags else { continue }
+                flags[uid] = MessageMapping.flags(message.flags)
+            }
+        }
+        return flags
     }
 
     private func searchUIDs(_ range: ClosedRange<UInt32>) async throws -> [UInt32] {
@@ -598,7 +626,7 @@ public actor IMAPConnection: IMAPSession {
     }
 
     /// Collapses sorted UIDs into contiguous ranges.
-    static func ranges(from uids: ArraySlice<UInt32>) -> [ClosedRange<UInt32>] {
+    package static func ranges(from uids: ArraySlice<UInt32>) -> [ClosedRange<UInt32>] {
         var result: [ClosedRange<UInt32>] = []
         for uid in uids {
             if let last = result.last, last.upperBound != UInt32.max, last.upperBound + 1 == uid {

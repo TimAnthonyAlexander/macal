@@ -55,7 +55,9 @@ public final class MailStore: Sendable {
                 t.column("uidValidity", .integer)
                 t.column("uidNext", .integer)
                 // The cached window: every message with lowestSyncedUID <= uid <= highestSyncedUID
-                // that exists on the server is cached. Both nil until the first sync.
+                // that exists on the server is cached. Both nil until the first sync. Rows below
+                // lowestSyncedUID can exist too: unread messages `FolderSyncer` caches outside
+                // the window.
                 t.column("highestSyncedUID", .integer)
                 t.column("lowestSyncedUID", .integer)
                 t.column("unseenCount", .integer).notNull().defaults(to: 0)
@@ -348,6 +350,20 @@ public final class MailStore: Sendable {
                 result[UInt32(truncatingIfNeeded: uid)] = MessageFlags(rawValue: row["flags"])
             }
             return result
+        }
+    }
+
+    /// How many cached messages of a folder lack \Seen.
+    func cachedUnseenCount(accountID: UUID, path: String, uidValidity: UInt32) async throws -> Int {
+        try await dbPool.read { db in
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT COUNT(*) FROM message
+                    WHERE accountID = ? AND folderPath = ? AND uidValidity = ? AND (flags & ?) = 0
+                    """,
+                arguments: [accountID.uuidString, path, uidValidity, MessageFlags.seen.rawValue]
+            ) ?? 0
         }
     }
 

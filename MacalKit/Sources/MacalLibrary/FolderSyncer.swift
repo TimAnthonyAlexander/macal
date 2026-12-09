@@ -27,8 +27,15 @@ struct FolderSyncer: Sendable {
         }
     }
 
+    /// At most this many rows below the window (`lowestSyncedUID`) per folder, the newest unread
+    /// first, then read ones. Unread messages beyond it stay uncached, so a folder with 100k
+    /// unread costs at most this many summaries (once) and this many flags per sync. While this
+    /// many unread rows are already cached below the window the UNSEEN search is skipped too.
+    static let belowWindowLimit = 2_000
+
     /// STATUS, then: first sync fetches the newest page; later syncs fetch summaries of new
-    /// UIDs and only the flags of the cached window, to pick up flag changes and deletions.
+    /// UIDs and only the flags of the cached window (and of the unread rows cached below it),
+    /// to pick up flag changes and deletions. Finally caches unread messages below the window.
     func syncFolder(path: String, account: MailAccount) async throws {
         let status = try await sessions.withSession(account) { try await $0.status(of: path) }
         guard let folder = try await store.beginFolderSync(accountID: account.id, path: path, status: status) else {
@@ -55,6 +62,7 @@ struct FolderSyncer: Sendable {
                 accountID: account.id, path: path, uidValidity: uidValidity, upserting: page.summaries,
                 highestSyncedUID: newestUID, lowestSyncedUID: page.lowestUID
             )
+            try await cacheUnseenBelowWindow(path: path, account: account, status: status, lowest: page.lowestUID)
             return
         }
 
@@ -86,15 +94,105 @@ struct FolderSyncer: Sendable {
             }
         }
 
+        // Rows below the window (unread messages cached by `cacheUnseenBelowWindow`): flags
+        // and existence by UID set, so one read elsewhere turns read and a deleted one goes.
+        if lowest > 1 {
+            let cachedBelow = try await store.cachedFlags(
+                accountID: account.id, path: path, uidValidity: uidValidity, in: 1...(lowest - 1))
+            if !cachedBelow.isEmpty {
+                let current = try await fetchFlags(path: path, account: account, uids: Array(cachedBelow.keys))
+                deleted += cachedBelow.keys.filter { current[$0] == nil }.sorted()
+                for (uid, flags) in current where cachedBelow[uid] != flags { flagUpdates[uid] = flags }
+            }
+        }
+
         // UIDVALIDITY changed between STATUS and EXAMINE: leave it for the next sync's reset.
         // (Only summaries carry UIDVALIDITY. Flags read in that same instant would be applied
         // to the old rows until the next sync's STATUS resets the folder.)
         guard upserts.allSatisfy({ $0.uidValidity == uidValidity }) else { return }
-        guard !upserts.isEmpty || !flagUpdates.isEmpty || !deleted.isEmpty || newHighest != nil else { return }
+        if !upserts.isEmpty || !flagUpdates.isEmpty || !deleted.isEmpty || newHighest != nil {
+            try await store.applySync(
+                accountID: account.id, path: path, uidValidity: uidValidity, upserting: upserts,
+                updatingFlags: flagUpdates, deletingUIDs: deleted, highestSyncedUID: newHighest
+            )
+        }
+        try await cacheUnseenBelowWindow(path: path, account: account, status: status, lowest: lowest)
+    }
+
+    /// The window holds only the newest `pageSize` messages, but STATUS UNSEEN (the sidebar
+    /// count) covers the whole folder. Caches the unread messages below the window as rows
+    /// outside it, so unread lists match the count. `lowestSyncedUID` is not moved: these rows
+    /// are sparse, and `loadOlder` still pages down from the window's bound (upserting over
+    /// them). Skipped when nothing is unread, the whole folder is in the window, the cached
+    /// unread rows already match STATUS UNSEEN, or `belowWindowLimit` unread rows are cached
+    /// below the window. Rows below the window stay within `belowWindowLimit`: the newest
+    /// unread are kept, then the newest read; the rest are dropped.
+    func cacheUnseenBelowWindow(
+        path: String, account: MailAccount, status: FolderStatus, lowest: UInt32
+    ) async throws {
+        guard status.unseenCount > 0, lowest > 1 else { return }
+        let uidValidity = status.uidValidity
+        let cachedUnseen = try await store.cachedUnseenCount(accountID: account.id, path: path, uidValidity: uidValidity)
+        guard cachedUnseen != status.unseenCount else { return }
+        let cachedBelow = try await store.cachedFlags(
+            accountID: account.id, path: path, uidValidity: uidValidity, in: 1...(lowest - 1))
+        let unreadBelow = cachedBelow.filter { !$0.value.contains(.seen) }.keys
+        guard unreadBelow.count < Self.belowWindowLimit else { return }
+
+        let unseen = try await sessions.withSession(account) { try await $0.searchUnseen(in: path) }
+        let missing = unseen.filter { $0 < lowest && cachedBelow[$0] == nil }
+        guard !missing.isEmpty else { return }
+
+        let readBelow = cachedBelow.filter { $0.value.contains(.seen) }.keys
+        let ranked = (missing + unreadBelow).sorted(by: >) + readBelow.sorted(by: >)
+        let kept = Set(ranked.prefix(Self.belowWindowLimit))
+        let toFetch = missing.filter(kept.contains)
+        let dropped = cachedBelow.keys.filter { !kept.contains($0) }.sorted()
+        guard !toFetch.isEmpty else { return }
+
+        let summaries = try await fetchSummaries(path: path, account: account, uids: toFetch)
+        guard summaries.allSatisfy({ $0.uidValidity == uidValidity }) else { return }
         try await store.applySync(
-            accountID: account.id, path: path, uidValidity: uidValidity, upserting: upserts,
-            updatingFlags: flagUpdates, deletingUIDs: deleted, highestSyncedUID: newHighest
+            accountID: account.id, path: path, uidValidity: uidValidity, upserting: summaries,
+            deletingUIDs: dropped
         )
+    }
+
+    /// Summaries of the existing messages among `uids` (any order, sparse). One UID FETCH per
+    /// 500 UIDs on a real connection; other sessions get one range fetch per run of UIDs.
+    func fetchSummaries(path: String, account: MailAccount, uids: [UInt32]) async throws -> [MessageSummary] {
+        let sorted = Array(Set(uids)).sorted()
+        guard !sorted.isEmpty else { return [] }
+        let wanted = Set(sorted)
+        return try await sessions.withSession(account) { session in
+            if let session = session as? any IMAPUIDSetSession {
+                return try await session.fetchSummaries(in: path, uidSet: sorted)
+            }
+            var result: [MessageSummary] = []
+            for range in IMAPConnection.ranges(from: sorted[...]) {
+                result += try await session.fetchSummaries(in: path, uids: range).filter { wanted.contains($0.uid) }
+            }
+            return result
+        }
+    }
+
+    /// Flags of the existing messages among `uids`, fetched like `fetchSummaries(path:account:uids:)`.
+    func fetchFlags(path: String, account: MailAccount, uids: [UInt32]) async throws -> [UInt32: MessageFlags] {
+        let sorted = Array(Set(uids)).sorted()
+        guard !sorted.isEmpty else { return [:] }
+        let wanted = Set(sorted)
+        return try await sessions.withSession(account) { session in
+            if let session = session as? any IMAPUIDSetSession {
+                return try await session.fetchFlags(in: path, uidSet: sorted)
+            }
+            var result: [UInt32: MessageFlags] = [:]
+            for range in IMAPConnection.ranges(from: sorted[...]) {
+                for (uid, flags) in try await session.fetchFlags(in: path, uids: range) where wanted.contains(uid) {
+                    result[uid] = flags
+                }
+            }
+            return result
+        }
     }
 
     /// The next page below the folder's cached window.

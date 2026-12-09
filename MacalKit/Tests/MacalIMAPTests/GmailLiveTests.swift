@@ -4,7 +4,8 @@ import Testing
 @testable import MacalIMAP
 
 /// Read-only tests against a real Gmail account. Run with `MACAL_LIVE_TESTS=1`.
-/// They only LIST, STATUS, EXAMINE and UID FETCH (BODY.PEEK), so nothing on the server changes.
+/// They only LIST, STATUS, EXAMINE, UID SEARCH and UID FETCH (BODY.PEEK), so nothing on the
+/// server changes.
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["MACAL_LIVE_TESTS"] == "1"))
 struct GmailLiveTests {
     /// The Gmail test account, from `MACAL_LIVE_GMAIL_USER`.
@@ -123,6 +124,38 @@ struct GmailLiveTests {
             let wideFlags = try await session.fetchFlags(in: "INBOX", uids: wideLower...newest)
             #expect(Set(wideFlags.keys) == Set(wide.map(\.uid)))
             #expect(try await session.fetchFlags(in: "INBOX", uids: (status.uidNext + 1_000)...(status.uidNext + 1_010)).isEmpty)
+        } catch {
+            await session.logout()
+            throw error
+        }
+        await session.logout()
+    }
+
+    /// UID SEARCH UNSEEN on INBOX, then a few of its UIDs fetched by UID set: every one comes
+    /// back without \Seen, and fetching did not change that. With nothing unread only the empty
+    /// SEARCH reply is checked.
+    @Test func searchUnseenAndFetchByUIDSet() async throws {
+        let session = try await connect()
+        let connection = try #require(session as? IMAPConnection)
+        do {
+            let folder = "INBOX"
+            let status = try await session.status(of: folder)
+            let unseen = try await session.searchUnseen(in: folder)
+            #expect(unseen == unseen.sorted())
+            #expect(Set(unseen).count == unseen.count)
+            #expect(unseen.count == status.unseenCount)
+            #expect(unseen.allSatisfy { $0 > 0 && $0 < status.uidNext })
+            print("searchUnseen: \(unseen.count) unseen in \(folder) (STATUS UNSEEN \(status.unseenCount))")
+            guard !unseen.isEmpty else { await session.logout(); return }
+
+            // Oldest and newest few, so the set is sparse.
+            let sample = Array(Set(unseen.prefix(3) + unseen.suffix(3))).sorted()
+            let summaries = try await connection.fetchSummaries(in: folder, uidSet: sample)
+            #expect(summaries.map(\.uid) == sample)
+            #expect(summaries.allSatisfy { !$0.flags.contains(.seen) && $0.uidValidity == status.uidValidity })
+            let flags = try await connection.fetchFlags(in: folder, uidSet: sample)
+            #expect(Set(flags.keys) == Set(sample))
+            #expect(flags.values.allSatisfy { !$0.contains(.seen) })
         } catch {
             await session.logout()
             throw error
