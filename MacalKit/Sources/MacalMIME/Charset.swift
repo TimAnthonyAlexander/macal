@@ -34,7 +34,7 @@ enum Charset {
         return windows1252(bytes)
     }
 
-    private static func normalizedName(_ charset: String?) -> String? {
+    static func normalizedName(_ charset: String?) -> String? {
         guard let charset else { return nil }
         let name = charset
             .trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'"))

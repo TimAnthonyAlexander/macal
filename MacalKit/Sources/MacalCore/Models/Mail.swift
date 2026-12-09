@@ -87,14 +87,19 @@ public struct MessageSummary: Codable, Sendable, Hashable, Identifiable {
     public var flags: MessageFlags
     public var size: Int
     public var hasAttachments: Bool
+    /// The first ~200 characters of the message text, whitespace collapsed, for the list.
+    /// Nil until sync has fetched it.
+    public var preview: String?
 
     public var id: String { "\(accountID.uuidString)|\(folderPath)|\(uidValidity)|\(uid)" }
 
     public init(
         accountID: UUID, folderPath: String, uidValidity: UInt32, uid: UInt32,
         messageID: String?, subject: String, from: [EmailAddress], to: [EmailAddress],
-        cc: [EmailAddress], date: Date, flags: MessageFlags, size: Int, hasAttachments: Bool
+        cc: [EmailAddress], date: Date, flags: MessageFlags, size: Int, hasAttachments: Bool,
+        preview: String? = nil
     ) {
+        self.preview = preview
         self.accountID = accountID
         self.folderPath = folderPath
         self.uidValidity = uidValidity

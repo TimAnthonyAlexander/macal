@@ -163,6 +163,44 @@ struct GmailLiveTests {
         await session.logout()
     }
 
+    /// Previews of the newest 10 INBOX messages are non-empty; the newest 200 are timed. Flags
+    /// are compared before and after, so the partial fetches provably did not set \Seen.
+    @Test(.timeLimit(.minutes(2))) func previewsOfNewestMessages() async throws {
+        let session = try await connect()
+        let connection = try #require(session as? IMAPConnection)
+        do {
+            let folder = "INBOX"
+            let status = try await session.status(of: folder)
+            try #require(status.messageCount > 0, "INBOX is empty; nothing to fetch.")
+            let newest = status.uidNext - 1
+            let flagsBefore = try await session.fetchFlags(in: folder, uids: (newest > 3_000 ? newest - 3_000 : 1)...newest)
+            let newestUIDs = Array(flagsBefore.keys.sorted().suffix(200))
+
+            let start = ContinuousClock.now
+            let previews = try await connection.fetchPreviews(in: folder, uidValidity: status.uidValidity, uids: newestUIDs)
+            let elapsed = ContinuousClock.now - start
+
+            let newestTen = newestUIDs.suffix(10)
+            for uid in newestTen {
+                let preview = try #require(previews[uid], "no preview for UID \(uid)")
+                #expect(!preview.isEmpty, "empty preview for UID \(uid)")
+                #expect(preview.count <= 200)
+                #expect(!preview.contains("\u{FFFD}"), "UID \(uid): \(preview)")
+            }
+            #expect(Set(previews.keys) == Set(newestUIDs))
+            let empty = previews.values.filter(\.isEmpty).count
+            print("Previews: \(previews.count) of \(newestUIDs.count) INBOX messages in \(elapsed), \(empty) empty")
+            for uid in newestTen.reversed() { print("  \(uid): \(previews[uid] ?? "-")") }
+
+            let flagsAfter = try await session.fetchFlags(in: folder, uids: newestUIDs.first!...newestUIDs.last!)
+            #expect(newestUIDs.allSatisfy { flagsAfter[$0] == flagsBefore[$0] })
+        } catch {
+            await session.logout()
+            throw error
+        }
+        await session.logout()
+    }
+
     /// The largest message over 2 MB in All Mail, fetched whole. Skips if there is none.
     @Test(.timeLimit(.minutes(5))) func largestMessage() async throws {
         let session = try await connect()

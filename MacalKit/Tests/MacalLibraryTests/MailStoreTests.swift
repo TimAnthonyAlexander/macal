@@ -21,7 +21,7 @@ struct MailStoreTests {
                 try String.fetchOne(db, sql: "PRAGMA journal_mode")
             )
         }
-        #expect(applied == ["v1", "v2", "v3"])
+        #expect(applied == ["v1", "v2", "v3", "v4"])
         #expect(Set(tables).isSuperset(of: ["folder", "message", "accountTransport", "messageAddress"]))
         #expect(journalMode == "wal")
         #expect(FileManager.default.fileExists(atPath: directory.appending(path: "mail.sqlite").path(percentEncoded: false)))
@@ -169,6 +169,95 @@ struct MailStoreTests {
             try await store.replaceFolders(accountID: account, with: folders)
             let paths = try await store.storedFolders(accountID: account).map(\.folder.path)
             #expect(paths == ["INBOX", "Drafts", "Sent", "Trash", "Alpha", "Zeta"])
+        }
+    }
+
+    // MARK: - Previews
+
+    private func stored(_ store: MailStore, _ path: String = "INBOX") async throws -> [UInt32: MessageSummary] {
+        let rows = try await store.dbPool.read { db in
+            try MailStore.fetchMessages(db, accountID: account, path: path, limit: 1_000)
+        }
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.uid, $0) })
+    }
+
+    @Test func migrationAddsPreviewColumnToExistingRows() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "macal-library-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appending(path: "mail.sqlite").path(percentEncoded: false)
+        do {
+            let queue = try DatabaseQueue(path: path)
+            try MailStore.migrator.migrate(queue, upTo: "v3")
+            try await queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO folder (accountID, path, displayName, role, isSelectable, uidValidity) VALUES (?, 'INBOX', 'Inbox', 'inbox', 1, 1);
+                    INSERT INTO message (accountID, folderPath, uidValidity, uid, subject, fromJSON, toJSON, ccJSON, date, flags, size, hasAttachments)
+                    VALUES (?, 'INBOX', 1, 7, 'Old', '[]', '[]', '[]', 0, 0, 10, 0);
+                    """, arguments: [account.uuidString, account.uuidString])
+            }
+        }
+
+        let store = try MailStore(directory: directory)
+        let rows = try await stored(store)
+        #expect(rows[7]?.subject == "Old")
+        #expect(rows[7]?.preview == nil)
+        #expect(try await store.uidsLackingPreview(accountID: account, path: "INBOX", uidValidity: 1, limit: 10) == [7])
+    }
+
+    @Test func upsertKeepsPreviewWhenTheNewSummaryHasNone() async throws {
+        try await withTemporaryStore { store in
+            var first = makeSummary(account, "INBOX", uid: 1)
+            first.preview = "Hello there"
+            try await seed(store, folders: [makeFolder(account, "INBOX", role: .inbox)], summaries: [first, makeSummary(account, "INBOX", uid: 2)])
+            #expect(try await stored(store)[1]?.preview == "Hello there")
+            #expect(try await stored(store)[2]?.preview == nil)
+
+            // A re-fetched summary (no preview) with a flag change keeps the stored preview.
+            var refetched = makeSummary(account, "INBOX", uid: 1)
+            refetched.flags = .seen
+            try await store.applySync(accountID: account, path: "INBOX", uidValidity: 1, upserting: [refetched])
+            #expect(try await stored(store)[1]?.preview == "Hello there")
+            #expect(try await stored(store)[1]?.flags == .seen)
+
+            // A summary that does carry a preview replaces it.
+            refetched.preview = "Changed"
+            try await store.applySync(accountID: account, path: "INBOX", uidValidity: 1, upserting: [refetched])
+            #expect(try await stored(store)[1]?.preview == "Changed")
+        }
+    }
+
+    @Test func storePreviewsFillsOnlyMissingNewestFirst() async throws {
+        try await withTemporaryStore { store in
+            var summaries = (1...5).map { makeSummary(account, "INBOX", uid: $0) }
+            summaries[0].preview = "Kept"
+            try await seed(store, folders: [makeFolder(account, "INBOX", role: .inbox)], summaries: summaries)
+
+            #expect(try await store.uidsLackingPreview(accountID: account, path: "INBOX", uidValidity: 1, limit: 3) == [5, 4, 3])
+            #expect(try await store.uidsLackingPreview(
+                accountID: account, path: "INBOX", uidValidity: 1, among: [1, 2, 4, 99], limit: 10) == [4, 2])
+            #expect(try await store.uidsLackingPreview(accountID: account, path: "INBOX", uidValidity: 1, among: [], limit: 10).isEmpty)
+            #expect(try await store.uidsLackingPreview(accountID: account, path: "INBOX", uidValidity: 2, limit: 10).isEmpty)
+
+            try await store.storePreviews(accountID: account, path: "INBOX", uidValidity: 1, [1: "Overwritten?", 2: "Two", 3: "", 99: "Gone"])
+            // Another UIDVALIDITY names other messages: ignored.
+            try await store.storePreviews(accountID: account, path: "INBOX", uidValidity: 2, [4: "Wrong"])
+            let rows = try await stored(store)
+            #expect(rows[1]?.preview == "Kept")
+            #expect(rows[2]?.preview == "Two")
+            #expect(rows[3]?.preview == "")
+            #expect(rows[4]?.preview == nil)
+            #expect(try await store.uidsLackingPreview(accountID: account, path: "INBOX", uidValidity: 1, limit: 10) == [5, 4])
+
+            // A preview from the whole message fills a missing or empty one, never a real one.
+            try await store.storePreview("From content", for: summaries[2])
+            try await store.storePreview("From content", for: summaries[0])
+            try await store.storePreview("From content", for: summaries[4])
+            let after = try await stored(store)
+            #expect(after[3]?.preview == "From content")
+            #expect(after[1]?.preview == "Kept")
+            #expect(after[5]?.preview == "From content")
         }
     }
 }

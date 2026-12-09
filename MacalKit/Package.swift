@@ -25,11 +25,11 @@ let package = Package(
         // RFC 5322 / MIME parsing into `MessageContent`.
         .target(name: "MacalMIME", dependencies: ["MacalCore"]),
 
-        // IMAP client on swift-nio-imap.
+        // IMAP client on swift-nio-imap. MacalMIME decodes partially fetched parts into previews.
         .target(
             name: "MacalIMAP",
             dependencies: [
-                "MacalCore",
+                "MacalCore", "MacalMIME",
                 .product(name: "NIOIMAP", package: "swift-nio-imap"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOPosix", package: "swift-nio"),

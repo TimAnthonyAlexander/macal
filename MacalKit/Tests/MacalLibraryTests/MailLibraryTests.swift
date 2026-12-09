@@ -98,6 +98,27 @@ struct MailLibraryTests {
         }
     }
 
+    @Test func contentStoresPreviewWhenMissing() async throws {
+        try await withTemporaryStore { store in
+            let server = FakeIMAPServer()
+            let inbox = makeFolder(accountA.id, "INBOX", role: .inbox)
+            server.addFolder(inbox)
+            let body = "Lunch tomorrow?\r\n\r\nOn Mon, Dec 7, 2026 at 9:00 AM Sender wrote:\r\n> earlier"
+            server.addMessages(accountA.id, "INBOX", count: 2, raw: rawMessage(subject: "Hi", body: body))
+            var withPreview = makeSummary(accountA.id, "INBOX", uid: 2)
+            withPreview.preview = "Fetched preview"
+            let without = makeSummary(accountA.id, "INBOX", uid: 1)
+            try await seed(store, folders: [inbox], summaries: [without, withPreview])
+            let library = makeLibrary(store, server: server)
+
+            _ = try await library.content(of: without)
+            _ = try await library.content(of: withPreview)
+            let rows = try #require(await firstValue(of: library.messages(folderID: inbox.id, limit: 10)) { _ in true })
+            #expect(rows.first { $0.uid == 1 }?.preview == "Lunch tomorrow?")
+            #expect(rows.first { $0.uid == 2 }?.preview == "Fetched preview")
+        }
+    }
+
     @Test func folderIDParsingKeepsPipesInPath() {
         let id = UUID()
         let parsed = GRDBMailLibrary.parseFolderID("\(id.uuidString)|Work|2026")

@@ -51,6 +51,9 @@ struct LiveSyncTests {
 
             let messages = try #require(await firstValue(of: library.messages(folderID: inbox.id, limit: 50)) { _ in true })
             try #require(!messages.isEmpty, "INBOX has no cached messages")
+            // The sync fetched previews for the newest messages.
+            #expect(messages.prefix(10).allSatisfy { $0.preview != nil })
+            print("Live sync previews: \(messages.filter { $0.preview != nil }.count) of \(messages.count) newest INBOX rows")
             let unified = try #require(await firstValue(of: library.messages(role: .inbox, limit: 50)) { _ in true })
             #expect(unified.map(\.id) == messages.map(\.id))
 

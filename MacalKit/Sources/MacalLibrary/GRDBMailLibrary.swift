@@ -78,9 +78,18 @@ public final class GRDBMailLibrary: MailLibrary {
 
     // MARK: - Bodies
 
+    /// Also stores the message's preview from the parsed content if its row has none yet.
     public func content(of message: MessageSummary) async throws -> MessageContent {
         let raw = try await rawMessage(for: message)
-        return try await Self.parse(raw)
+        let content = try await Self.parse(raw)
+        if message.preview?.isEmpty ?? true {
+            try? await store.storePreview(await Self.preview(of: content), for: message)
+        }
+        return content
+    }
+
+    @concurrent private static func preview(of content: MessageContent) async -> String {
+        MessagePreview.preview(of: content)
     }
 
     public func attachmentData(of message: MessageSummary, index: Int) async throws -> Data {

@@ -67,7 +67,9 @@ struct MessageListView: View {
             ForEach(visibleMessages) { message in
                 MessageRow(
                     message: message,
-                    accountName: showsAccount ? model.account(withID: message.accountID)?.displayName : nil
+                    accountLabel: showsAccount
+                        ? model.account(withID: message.accountID).map { AccountLabel.short(for: $0.emailAddress) }
+                        : nil
                 )
                 .tag(message.id)
                 .onAppear {
@@ -119,52 +121,88 @@ private struct UnreadFill: Equatable {
 
 struct MessageRow: View {
     let message: MessageSummary
-    /// Shown in the unified inbox only.
-    let accountName: String?
+    /// The short account label, e.g. "timal@gmail". Shown in unified mailboxes only.
+    let accountLabel: String?
+
+    /// `.increased` while the row is selected and drawn on the accent color.
+    @Environment(\.backgroundProminence) private var prominence
+
+    static let gutterWidth: CGFloat = 12
 
     private var isUnseen: Bool { !message.flags.contains(.seen) }
+    private var isFlagged: Bool { message.flags.contains(.flagged) }
+    private var isSelected: Bool { prominence == .increased }
+
+    private var preview: String? {
+        guard let text = message.preview?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
+        else { return nil }
+        return text
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(sender)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            gutter
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(sender)
+                        .fontWeight(isUnseen ? .bold : .regular)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    // Gives way to the sender: a long domain truncates before the name does.
+                    if let accountLabel {
+                        Text(accountLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if message.hasAttachments {
+                        Image(systemName: "paperclip")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Has attachments")
+                    }
+                    Text(MailDate.listLabel(for: message.date))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+                Text(message.subject.isEmpty ? "No Subject" : message.subject)
                     .fontWeight(isUnseen ? .semibold : .regular)
                     .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(MailDate.listLabel(for: message.date))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(message.subject.isEmpty ? "No Subject" : message.subject)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if message.flags.contains(.flagged) {
-                    Image(systemName: "flag.fill")
-                        .font(.caption)
+                if let preview {
+                    Text(preview)
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel("Flagged")
-                }
-                if message.hasAttachments {
-                    Image(systemName: "paperclip")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("Has attachments")
-                }
-                if let accountName {
-                    Text(accountName)
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .layoutPriority(-1)
+                        .lineLimit(2, reservesSpace: false)
+                        .padding(.top, 1)
                 }
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 7)
         .accessibilityElement(children: .combine)
-        .accessibilityValue(isUnseen ? "Unread" : "")
+        .accessibilityValue([isUnseen ? "Unread" : nil, isFlagged ? "Flagged" : nil]
+            .compactMap(\.self).joined(separator: ", "))
+    }
+
+    /// Always reserved, so read and unread rows line up: the unread dot, and below it the flag.
+    private var gutter: some View {
+        VStack(spacing: 5) {
+            Circle()
+                .fill(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                .frame(width: 8, height: 8)
+                .opacity(isUnseen ? 1 : 0)
+                // Centers the dot on the sender's x-height.
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] }
+            if isFlagged {
+                Image(systemName: "flag.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.orange))
+            }
+        }
+        .frame(width: Self.gutterWidth)
+        .accessibilityHidden(true)
     }
 
     private var sender: String {

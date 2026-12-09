@@ -486,4 +486,98 @@ struct SyncEngineTests {
             #expect(await engine.sessionPool.liveSessionCount == 0)
         }
     }
+
+    // MARK: - Previews
+
+    private func previews(_ h: Harness, _ path: String) async throws -> [UInt32: String?] {
+        Dictionary(uniqueKeysWithValues: try await h.messages(gmail, path).map { ($0.uid, $0.preview) })
+    }
+
+    @Test func syncFillsPreviewsNewestFirstWithinTheCap() async throws {
+        let limit = FolderSyncer.previewLimit
+        try await withHarness(pageSize: limit + 100) { h in
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addMessages(gmail.id, "INBOX", count: limit + 100, flags: .seen)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            var stored = try await previews(h, "INBOX")
+            #expect(stored.count == limit + 100)
+            let filled = stored.filter { $0.value != nil }.keys.sorted()
+            // The newest `previewLimit`, in batches of `previewBatchSize`, newest first.
+            #expect(filled == Array(101...UInt32(limit + 100)))
+            #expect(stored[UInt32(limit + 100)] == "Preview \(limit + 100)")
+            let requests = h.server.state.withLock { $0.previewRequests }
+            #expect(requests.map(\.1.count) == Array(repeating: FolderSyncer.previewBatchSize, count: limit / FolderSyncer.previewBatchSize))
+            #expect(requests.first?.1.first == UInt32(limit + 100))
+
+            // The next sync continues with the rest and asks for nothing already filled.
+            h.server.state.withLock { $0.previewRequests.removeAll() }
+            await h.engine.syncNow(accountID: gmail.id)
+            stored = try await previews(h, "INBOX")
+            #expect(stored.values.allSatisfy { $0 != nil })
+            #expect(h.server.state.withLock { $0.previewRequests.flatMap(\.1) }.sorted() == Array(1...100))
+
+            // Nothing missing: no preview fetch at all.
+            h.server.state.withLock { $0.previewRequests.removeAll() }
+            await h.engine.syncNow(accountID: gmail.id)
+            #expect(h.server.state.withLock { $0.previewRequests.isEmpty })
+        }
+    }
+
+    @Test func newMessagesGetPreviewsAndKeepThemAcrossSyncs() async throws {
+        try await withHarness { h in
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addMessages(gmail.id, "INBOX", count: 5)
+            await h.engine.syncNow(accountID: gmail.id)
+            h.server.addMessages(gmail.id, "INBOX", count: 2)
+            h.server.setFlags(gmail.id, "INBOX", uid: 1, .seen)
+            h.server.state.withLock { $0.previewRequests.removeAll() }
+            await h.engine.syncNow(accountID: gmail.id)
+
+            let stored = try await previews(h, "INBOX")
+            #expect(stored.count == 7)
+            #expect(stored.allSatisfy { $0.value == "Preview \($0.key)" })
+            #expect(h.server.state.withLock { $0.previewRequests.map(\.1) } == [[7, 6]])
+            #expect(try await h.messages(gmail, "INBOX").first { $0.uid == 1 }?.flags == .seen)
+        }
+    }
+
+    @Test func loadOlderAndUnreadBackfillGetPreviews() async throws {
+        try await withHarness(pageSize: 50) { h in
+            seedJunk(h)
+            await h.engine.syncNow(accountID: gmail.id)
+            // The window (UIDs 169...218) and the 18 unread rows below it.
+            var stored = try await previews(h, "Junk")
+            #expect(stored.count == 68)
+            #expect(stored.values.allSatisfy { $0 != nil })
+
+            await h.engine.loadOlder(folderID: makeFolder(gmail.id, "Junk").id)
+            stored = try await previews(h, "Junk")
+            #expect(stored.count == 118)
+            #expect(stored.values.allSatisfy { $0 != nil })
+        }
+    }
+
+    @Test func previewFailureDoesNotFailTheSync() async throws {
+        try await withHarness { h in
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addFolder(makeFolder(gmail.id, "Archive", role: .archive))
+            h.server.addMessages(gmail.id, "INBOX", count: 3)
+            h.server.addMessages(gmail.id, "Archive", count: 2)
+            h.server.state.withLock { $0.previewError = .commandFailed(command: "UID FETCH", message: "nope") }
+            await h.engine.syncNow(accountID: gmail.id)
+
+            #expect(isSynced(await h.state(gmail)))
+            #expect(try await h.uids(gmail, "Archive") == [1, 2])
+            let before = try await previews(h, "INBOX")
+            #expect(before.values.allSatisfy { $0 == nil })
+
+            h.server.state.withLock { $0.previewError = nil }
+            await h.engine.syncNow(accountID: gmail.id)
+            let inbox = try await previews(h, "INBOX")
+            let archive = try await previews(h, "Archive")
+            #expect(inbox.values.allSatisfy { $0 != nil })
+            #expect(archive.values.allSatisfy { $0 != nil })
+        }
+    }
 }

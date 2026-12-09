@@ -169,6 +169,67 @@ enum MessageMapping {
             return true
         }
     }
+
+    /// The part a message preview is read from: the first text/plain leaf that is not an
+    /// attachment, else the first such text/html leaf. Attached messages are not entered.
+    /// Nil when the message has no text part.
+    static func previewPart(_ structure: BodyStructure) -> PreviewPart? {
+        var html: PreviewPart?
+        func visit(_ structure: BodyStructure, _ path: [Int]) -> PreviewPart? {
+            switch structure {
+            case .multipart(let multipart):
+                for (index, child) in multipart.parts.enumerated() {
+                    if let plain = visit(child, path + [index + 1]) { return plain }
+                }
+                return nil
+            case .singlepart(let part):
+                guard case .text(let text) = part.kind else { return nil }
+                let subtype = String(text.mediaSubtype).lowercased()
+                guard subtype == "plain" || subtype == "html" else { return nil }
+                let disposition = part.extension?.dispositionAndLanguage?.disposition
+                if disposition?.kind == .attachment { return nil }
+                let name = disposition?.filename ?? parameter("name", in: part.fields.parameters)
+                if let name, !name.isEmpty { return nil }
+                let candidate = PreviewPart(
+                    // A message that is not multipart has only part 1, its body.
+                    section: path.isEmpty ? [1] : path,
+                    encoding: part.fields.encoding.map { String($0) },
+                    charset: parameter("charset", in: part.fields.parameters),
+                    isHTML: subtype == "html",
+                    size: part.fields.octetCount
+                )
+                if candidate.isHTML {
+                    if html == nil { html = candidate }
+                    return nil
+                }
+                return candidate
+            }
+        }
+        return visit(structure, []) ?? html
+    }
+
+    /// A body parameter by name, ignoring the case servers send names in.
+    private static func parameter<Parameters: Sequence>(
+        _ name: String, in parameters: Parameters
+    ) -> String? where Parameters.Element == (key: String, value: String) {
+        parameters.first { $0.key.lowercased() == name }?.value
+    }
+}
+
+/// The body part of a message that its preview is read from, as BODYSTRUCTURE describes it.
+struct PreviewPart: Sendable, Hashable {
+    /// The part number path, e.g. [1] or [1, 1].
+    var section: [Int]
+    /// Content-Transfer-Encoding, e.g. "BASE64".
+    var encoding: String?
+    var charset: String?
+    var isHTML: Bool
+    /// The encoded size of the part in bytes.
+    var size: Int
+
+    /// How many bytes of the part are fetched. Plain text needs few; HTML often starts with
+    /// kilobytes of head and CSS before any text.
+    var byteLimit: Int { isHTML ? 8_192 : 2_048 }
 }
 
 extension ByteBuffer {

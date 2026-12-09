@@ -9,22 +9,34 @@ struct FolderSyncer: Sendable {
     /// Messages fetched on a folder's first sync and per `loadOlder` page.
     let pageSize: Int
 
-    /// Folder list, then every selectable folder in display order (Inbox first).
+    /// Folder list, then every selectable folder in display order (Inbox first), then the
+    /// previews of every folder in the same order. Previews come last because they cost a
+    /// body fetch per message: every folder's list is current before the first one is fetched.
     func syncAccount(_ account: MailAccount) async throws {
         let folders = try await sessions.withSession(account) { try await $0.listFolders() }
             .filter { $0.accountID == account.id }
         try Task.checkCancellation()
         try await store.replaceFolders(accountID: account.id, with: folders)
-        for folder in FolderOrdering.sorted(folders) where folder.isSelectable {
+        let selectable = FolderOrdering.sorted(folders).filter(\.isSelectable)
+        for folder in selectable {
             try Task.checkCancellation()
             do {
-                try await syncFolder(path: folder.path, account: account)
+                try await syncFolderSummaries(path: folder.path, account: account)
             } catch IMAPError.commandFailed {
                 // The server refused STATUS/EXAMINE/FETCH for this one folder (e.g. it was
                 // deleted after LIST). Skip it; the other folders still sync.
                 continue
             }
         }
+        for folder in selectable {
+            try await fillPreviews(path: folder.path, account: account)
+        }
+    }
+
+    /// One folder's summaries (`syncFolderSummaries`), then its previews.
+    func syncFolder(path: String, account: MailAccount) async throws {
+        try await syncFolderSummaries(path: path, account: account)
+        try await fillPreviews(path: path, account: account)
     }
 
     /// At most this many rows below the window (`lowestSyncedUID`) per folder, the newest unread
@@ -36,7 +48,7 @@ struct FolderSyncer: Sendable {
     /// STATUS, then: first sync fetches the newest page; later syncs fetch summaries of new
     /// UIDs and only the flags of the cached window (and of the unread rows cached below it),
     /// to pick up flag changes and deletions. Finally caches unread messages below the window.
-    func syncFolder(path: String, account: MailAccount) async throws {
+    func syncFolderSummaries(path: String, account: MailAccount) async throws {
         let status = try await sessions.withSession(account) { try await $0.status(of: path) }
         guard let folder = try await store.beginFolderSync(accountID: account.id, path: path, status: status) else {
             return
@@ -117,6 +129,45 @@ struct FolderSyncer: Sendable {
             )
         }
         try await cacheUnseenBelowWindow(path: path, account: account, status: status, lowest: lowest)
+    }
+
+    /// Previews fetched per folder per call at most; the rest follow on later syncs, so the
+    /// first sync of a huge account stays bounded.
+    static let previewLimit = 300
+    /// UIDs per `fetchPreviews` call. Each batch is stored as it arrives, so the list fills in
+    /// while the rest load.
+    static let previewBatchSize = 50
+
+    /// `fillPreviews(path:account:uidValidity:among:)` for the folder's stored UIDVALIDITY.
+    func fillPreviews(path: String, account: MailAccount) async throws {
+        guard let uidValidity = try await store.folder(accountID: account.id, path: path)?.uidValidity else { return }
+        try await fillPreviews(path: path, account: account, uidValidity: uidValidity)
+    }
+
+    /// Runs after the folder's summaries are stored, so the list shows first. Fetches the
+    /// previews of cached messages that have none (`preview IS NULL`), newest first, at most
+    /// `previewLimit`; with `uids`, only among those. Previews are cosmetic: a failure ends
+    /// this step without failing the sync, and the next sync tries again.
+    func fillPreviews(path: String, account: MailAccount, uidValidity: UInt32, among uids: [UInt32]? = nil) async throws {
+        let missing = try await store.uidsLackingPreview(
+            accountID: account.id, path: path, uidValidity: uidValidity, among: uids, limit: Self.previewLimit)
+        for start in stride(from: 0, to: missing.count, by: Self.previewBatchSize) {
+            try Task.checkCancellation()
+            let batch = Array(missing[start..<min(start + Self.previewBatchSize, missing.count)])
+            let previews: [UInt32: String]
+            do {
+                previews = try await sessions.withSession(account) { session in
+                    guard let session = session as? any IMAPPreviewSession else { return [:] }
+                    return try await session.fetchPreviews(in: path, uidValidity: uidValidity, uids: batch)
+                }
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                return
+            }
+            guard !previews.isEmpty else { return }
+            try await store.storePreviews(accountID: account.id, path: path, uidValidity: uidValidity, previews)
+        }
     }
 
     /// The window holds only the newest `pageSize` messages, but STATUS UNSEEN (the sidebar
@@ -208,6 +259,7 @@ struct FolderSyncer: Sendable {
             accountID: account.id, path: path, uidValidity: uidValidity, upserting: page.summaries,
             lowestSyncedUID: page.lowestUID
         )
+        try await fillPreviews(path: path, account: account, uidValidity: uidValidity, among: page.summaries.map(\.uid))
     }
 
     /// Up to `pageSize` of the newest messages with UID < `upperExclusive`, walking down in

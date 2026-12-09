@@ -131,6 +131,12 @@ public final class MailStore: Sendable {
                 }
             }
         }
+        migrator.registerMigration("v4") { db in
+            // `MessageSummary.preview`: NULL until fetched, "" for a message without text.
+            try db.alter(table: "message") { t in
+                t.add(column: "preview", .text)
+            }
+        }
         return migrator
     }
 
@@ -353,6 +359,58 @@ public final class MailStore: Sendable {
         }
     }
 
+    /// Cached UIDs of a folder whose preview was never fetched (NULL), newest first, at most
+    /// `limit`. With `among`, only those UIDs are considered.
+    func uidsLackingPreview(
+        accountID: UUID, path: String, uidValidity: UInt32, among uids: [UInt32]? = nil, limit: Int
+    ) async throws -> [UInt32] {
+        try await dbPool.read { db in
+            var sql = """
+                SELECT uid FROM message
+                WHERE accountID = ? AND folderPath = ? AND uidValidity = ? AND preview IS NULL
+                """
+            var arguments: StatementArguments = [accountID.uuidString, path, uidValidity]
+            if let uids {
+                guard !uids.isEmpty else { return [] }
+                sql += " AND uid IN (SELECT value FROM json_each(?))"
+                arguments += [String(decoding: try JSONEncoder().encode(uids), as: UTF8.self)]
+            }
+            sql += " ORDER BY date DESC, uid DESC LIMIT ?"
+            arguments += [max(limit, 0)]
+            return try Int64.fetchAll(db, sql: sql, arguments: arguments).map { UInt32(truncatingIfNeeded: $0) }
+        }
+    }
+
+    /// Stores fetched previews on the rows that have none yet. Rows of another UIDVALIDITY or
+    /// that are gone are skipped.
+    func storePreviews(accountID: UUID, path: String, uidValidity: UInt32, _ previews: [UInt32: String]) async throws {
+        guard !previews.isEmpty else { return }
+        try await dbPool.write { db in
+            let update = try db.cachedStatement(sql: """
+                UPDATE message SET preview = ?
+                WHERE accountID = ? AND folderPath = ? AND uidValidity = ? AND uid = ? AND preview IS NULL
+                """)
+            for (uid, preview) in previews.sorted(by: { $0.key < $1.key }) {
+                try update.execute(arguments: [preview, accountID.uuidString, path, uidValidity, uid])
+            }
+        }
+    }
+
+    /// Stores the preview computed from a downloaded message when the row has none, or only
+    /// an empty one (a partial fetch can come up empty where the whole message does not).
+    func storePreview(_ preview: String, for message: MessageSummary) async throws {
+        try await dbPool.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE message SET preview = ?
+                    WHERE accountID = ? AND folderPath = ? AND uidValidity = ? AND uid = ?
+                        AND (preview IS NULL OR (preview = '' AND ? != ''))
+                    """,
+                arguments: [preview, message.accountID.uuidString, message.folderPath, message.uidValidity, message.uid, preview]
+            )
+        }
+    }
+
     /// How many cached messages of a folder lack \Seen.
     func cachedUnseenCount(accountID: UUID, path: String, uidValidity: UInt32) async throws -> Int {
         try await dbPool.read { db in
@@ -527,16 +585,18 @@ public final class MailStore: Sendable {
         let statement = try db.cachedStatement(sql: """
             INSERT INTO message (
                 accountID, folderPath, uidValidity, uid, messageID, subject, fromJSON, toJSON, ccJSON,
-                date, flags, size, hasAttachments
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                date, flags, size, hasAttachments, preview
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(accountID, folderPath, uidValidity, uid) DO UPDATE SET
                 messageID = excluded.messageID, subject = excluded.subject, fromJSON = excluded.fromJSON,
                 toJSON = excluded.toJSON, ccJSON = excluded.ccJSON, date = excluded.date,
-                flags = excluded.flags, size = excluded.size, hasAttachments = excluded.hasAttachments
+                flags = excluded.flags, size = excluded.size, hasAttachments = excluded.hasAttachments,
+                preview = COALESCE(excluded.preview, preview)
             WHERE messageID IS NOT excluded.messageID OR subject IS NOT excluded.subject
                 OR fromJSON IS NOT excluded.fromJSON OR toJSON IS NOT excluded.toJSON
                 OR ccJSON IS NOT excluded.ccJSON OR date IS NOT excluded.date OR flags IS NOT excluded.flags
                 OR size IS NOT excluded.size OR hasAttachments IS NOT excluded.hasAttachments
+                OR (excluded.preview IS NOT NULL AND preview IS NOT excluded.preview)
             RETURNING id
             """)
         let clearAddresses = try db.cachedStatement(sql: "DELETE FROM messageAddress WHERE messageRowID = ?")
@@ -654,7 +714,8 @@ public final class MailStore: Sendable {
             date: Date(timeIntervalSince1970: date),
             flags: MessageFlags(rawValue: row["flags"]),
             size: row["size"],
-            hasAttachments: row["hasAttachments"]
+            hasAttachments: row["hasAttachments"],
+            preview: row["preview"]
         )
     }
 }
@@ -710,6 +771,7 @@ struct MessageRowValues: Sendable {
             summary.accountID.uuidString, summary.folderPath, summary.uidValidity, summary.uid,
             summary.messageID, summary.subject, try json(summary.from), try json(summary.to), try json(summary.cc),
             summary.date.timeIntervalSince1970, summary.flags.rawValue, summary.size, summary.hasAttachments,
+            summary.preview,
         ]
     }
 }

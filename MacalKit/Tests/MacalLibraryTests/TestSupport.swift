@@ -141,6 +141,10 @@ final class FakeIMAPServer: IMAPSessionFactory {
         var unseenSearchCount = 0
         /// Sessions with a generation below this fail with `connectionClosed`.
         var minimumLiveGeneration: [UUID: Int] = [:]
+        /// UIDs passed to `fetchPreviews`, per call.
+        var previewRequests: [(String, [UInt32])] = []
+        /// When set, `fetchPreviews` fails with this.
+        var previewError: IMAPError?
     }
 
     let state = Mutex(State())
@@ -281,4 +285,20 @@ struct FakeSession: IMAPSession {
     }
 
     func logout() async {}
+}
+
+extension FakeSession: IMAPPreviewSession {
+    /// Every existing message's preview is "Preview <uid>".
+    func fetchPreviews(in folderPath: String, uidValidity: UInt32, uids: [UInt32]) async throws -> [UInt32: String] {
+        let folder = try folder(folderPath)
+        let error = server.state.withLock { state -> IMAPError? in
+            state.previewRequests.append((folderPath, uids))
+            return state.previewError
+        }
+        if let error { throw error }
+        guard folder.uidValidity == uidValidity else { return [:] }
+        var previews: [UInt32: String] = [:]
+        for uid in uids where folder.messages[uid] != nil { previews[uid] = "Preview \(uid)" }
+        return previews
+    }
 }
