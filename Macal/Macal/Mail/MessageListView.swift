@@ -12,12 +12,7 @@ struct MessageListView: View {
 
     private var list: MessageListModel { controller.list }
 
-    /// The rows shown. With "unread only" on, a selected message stays in the list after it
-    /// is marked read, so opening a message does not make it vanish under the pointer.
-    private var visibleMessages: [MessageSummary] {
-        guard unreadOnly else { return list.messages }
-        return list.messages.filter { !$0.flags.contains(.seen) || controller.selection.contains($0.id) }
-    }
+    private var visibleMessages: [MessageSummary] { controller.visibleMessages }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -50,6 +45,7 @@ struct MessageListView: View {
         }
         // Unread-only filters the loaded window. Keep widening it over the cache until enough
         // unread rows show (or the cache is exhausted), so an older unread message is found.
+        .onChange(of: unreadOnly, initial: true) { controller.unreadOnly = unreadOnly }
         .task(id: UnreadFill(enabled: unreadOnly, loaded: list.messages.count, visible: visibleMessages.count)) {
             if unreadOnly, list.hasLoaded, visibleMessages.count < 30 { list.loadMoreCached() }
         }

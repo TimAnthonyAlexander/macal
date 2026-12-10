@@ -294,6 +294,7 @@ public actor IMAPConnection: IMAPSession {
 
     public func status(of folderPath: String) async throws -> FolderStatus {
         try await serialized {
+            try await leaveIfOpen(folderPath)
             let reply = try await sendOK(
                 .status(Self.mailboxName(folderPath), [.uidValidity, .uidNext, .messageCount, .unseenCount]),
                 name: "STATUS"
@@ -397,6 +398,22 @@ public actor IMAPConnection: IMAPSession {
         }
         opened = OpenFolder(path: path, uidValidity: uidValidity, readWrite: readWrite)
         return uidValidity
+    }
+
+    /// Leaves `path` if it is the open folder. STATUS on the selected mailbox can return the
+    /// counts from when it was opened (RFC 3501 6.3.10 says not to send it there), which made
+    /// unread counts jump back after marking messages read. UNSELECT never expunges; without
+    /// it, CLOSE is only safe on an EXAMINEd folder, so a SELECTed one stays open.
+    private func leaveIfOpen(_ path: String) async throws {
+        guard let opened, opened.path == path else { return }
+        if capabilities.contains(.unselect) {
+            _ = try await sendOK(.unselect, name: "UNSELECT")
+        } else if !opened.readWrite {
+            _ = try await sendOK(.close, name: "CLOSE")
+        } else {
+            return
+        }
+        self.opened = nil
     }
 
     /// UIDs of messages larger than `size` bytes (UID SEARCH LARGER), ascending. Read-only

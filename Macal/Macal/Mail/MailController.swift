@@ -15,11 +15,22 @@ final class MailController {
 
     let list = MessageListModel()
 
+    /// "Unread only" from the list's filter button, mirrored here so the next selection
+    /// after a move stays among the rows that are shown.
+    var unreadOnly = false
+
+    /// The rows shown. With "unread only" on, a selected message stays in the list after it
+    /// is marked read, so opening a message does not make it vanish under the pointer.
+    var visibleMessages: [MessageSummary] {
+        guard unreadOnly else { return list.messages }
+        return list.messages.filter { !$0.flags.contains(.seen) || selection.contains($0.id) }
+    }
+
     var selection: Set<String> = [] {
         didSet {
             guard selection != oldValue else { return }
             refreshSelectedMessages()
-            scheduleMarkRead()
+            markOpenedRead()
         }
     }
 
@@ -37,10 +48,8 @@ final class MailController {
     private(set) var searchFocusRequest = 0
 
     @ObservationIgnored weak var model: AppModel?
-    @ObservationIgnored private var markReadTask: Task<Void, Never>?
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
 
-    static let markReadDelay = Duration.seconds(1)
     static let bannerDuration = Duration.seconds(6)
 
     /// The one selected message, if exactly one is selected.
@@ -49,7 +58,6 @@ final class MailController {
     }
 
     func stop() {
-        markReadTask?.cancel()
         bannerTask?.cancel()
         list.stop()
     }
@@ -177,7 +185,7 @@ final class MailController {
     /// below them, or above when they were last.
     private func selectNext(afterRemoving removed: Set<String>) {
         guard !selection.isDisjoint(with: removed) else { return }
-        let messages = list.messages
+        let messages = visibleMessages
         guard let last = messages.lastIndex(where: { removed.contains($0.id) }) else {
             selection.subtract(removed)
             return
@@ -191,19 +199,12 @@ final class MailController {
         }
     }
 
-    /// Marks a single selected unread message read once it stayed selected for a moment.
-    private func scheduleMarkRead() {
-        markReadTask?.cancel()
-        guard let message = single, !message.flags.contains(.seen) else { return }
-        let id = message.id
-        markReadTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.markReadDelay)
-            guard !Task.isCancelled, let self, let current = single, current.id == id,
-                  !current.flags.contains(.seen),
-                  model?.actions.canPerform(.markRead, on: current) == true
-            else { return }
-            run(.markRead, on: [current])
-        }
+    /// Marks a single selected unread message read as soon as it is opened.
+    private func markOpenedRead() {
+        guard let message = single, !message.flags.contains(.seen),
+              model?.actions.canPerform(.markRead, on: message) == true
+        else { return }
+        run(.markRead, on: [message])
     }
 }
 
