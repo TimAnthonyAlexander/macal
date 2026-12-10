@@ -49,6 +49,15 @@ public enum AccountSyncState: Sendable, Hashable {
     case needsAuthentication
 }
 
+/// New mail as the sync finds it, for notifications. `DefaultMailSyncEngine` implements it
+/// next to `MailSyncEngine`.
+public protocol NewMailSource: Sendable {
+    /// Each element is the unread mail that arrived in one inbox in one sync, oldest first.
+    /// Mail found by an account's or folder's first sync is never reported. Emits nothing on
+    /// subscribing.
+    func newMail() -> AsyncStream<[MessageSummary]>
+}
+
 /// Write side: pulls server state into the local store.
 public protocol MailSyncEngine: Sendable {
     /// Starts periodic background sync of all accounts from the `AccountRepository`.

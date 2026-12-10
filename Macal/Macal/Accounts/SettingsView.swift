@@ -188,10 +188,20 @@ private struct AccountEditor: View {
     @State private var warning: String?
     @State private var task: Task<Void, Never>?
     @State private var isReauthenticating = false
+    @State private var isNotifying: Bool
 
     init(account: MailAccount) {
         self.account = account
         _draft = State(initialValue: account)
+        _isNotifying = State(initialValue: !MailNotifier.isMuted(account.id))
+    }
+
+    /// Saved right away, apart from the account fields that Save verifies.
+    private var notifies: Binding<Bool> {
+        Binding(get: { isNotifying }, set: { value in
+            isNotifying = value
+            MailNotifier.setMuted(!value, for: account.id)
+        })
     }
 
     var body: some View {
@@ -214,6 +224,9 @@ private struct AccountEditor: View {
                             Button("Sign In Again…") { isReauthenticating = true }
                         }
                     }
+                }
+                Section {
+                    Toggle("Notify About New Mail", isOn: notifies)
                 }
                 Section("Signature") {
                     TextField("Signature", text: signature, prompt: Text("None"), axis: .vertical)

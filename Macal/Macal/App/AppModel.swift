@@ -94,6 +94,8 @@ final class AppModel {
     @ObservationIgnored private var openComposers: [UUID: ComposeModel] = [:]
 
     @ObservationIgnored private var started = false
+    /// Notifications for new mail; set in `start()` when the engine reports new mail.
+    @ObservationIgnored private var notifier: MailNotifier?
     @ObservationIgnored private var observers: [Task<Void, Never>] = []
     @ObservationIgnored private var folderObservers: [UUID: Task<Void, Never>] = [:]
 
@@ -183,10 +185,16 @@ final class AppModel {
                 self?.outboxNotice = MailController.Banner(text: warning.message)
             }
         })
+        if let source = sync as? any NewMailSource {
+            let notifier = MailNotifier(model: self)
+            notifier.start(source: source)
+            self.notifier = notifier
+        }
         Task { await sync.start() }
     }
 
     func stop() async {
+        notifier?.stop()
         observers.forEach { $0.cancel() }
         folderObservers.values.forEach { $0.cancel() }
         await sync.stop()

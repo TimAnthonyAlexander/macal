@@ -10,6 +10,9 @@ struct PendingChanges: Sendable {
     /// owns the value, so an older change finishing never clears a newer one.
     var flags: [String: (flags: MessageFlags, token: UInt64)] = [:]
     var nextToken: UInt64 = 0
+    /// Message-IDs of messages Macal moved or deleted, with when. A moved message shows up
+    /// again in its destination, and that arrival is not new mail.
+    var removedMessageIDs: [String: Date] = [:]
 
     var isEmpty: Bool { hidden.isEmpty && flags.isEmpty }
 }
@@ -106,10 +109,29 @@ extension MailStore {
                 removed.append(RemovedMessage(summary: current, bodyFile: row["bodyFile"]))
             }
             try Self.adjustUnseen(unseenDelta, in: db)
+            let now = Date()
             self.pending.withLock { state in
-                for message in removed { state.hidden.insert(message.summary.id) }
+                state.removedMessageIDs = state.removedMessageIDs.filter {
+                    now.timeIntervalSince($0.value) < Self.movedMessageMemory
+                }
+                for message in removed {
+                    state.hidden.insert(message.summary.id)
+                    if let id = message.summary.messageID { state.removedMessageIDs[id] = now }
+                }
             }
             return removed
+        }
+    }
+
+    /// How long a moved message's Message-ID is remembered by `wasRecentlyMoved`.
+    static let movedMessageMemory: TimeInterval = 15 * 60
+
+    /// Whether Macal moved or deleted a message with this Message-ID in the last
+    /// `movedMessageMemory`, so finding it in another folder is not new mail.
+    func wasRecentlyMoved(messageID: String?) -> Bool {
+        guard let messageID else { return false }
+        return pending.withLock { state in
+            state.removedMessageIDs[messageID].map { Date().timeIntervalSince($0) < Self.movedMessageMemory } ?? false
         }
     }
 

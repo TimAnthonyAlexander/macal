@@ -8,6 +8,9 @@ struct FolderSyncer: Sendable {
     let sessions: MailSessionPool
     /// Messages fetched on a folder's first sync and per `loadOlder` page.
     let pageSize: Int
+    /// Receives unread messages that arrived in an inbox since its last sync. Never fed by a
+    /// folder's first sync, so a new account or a reset folder does not count as new mail.
+    var newMail: NewMailBroadcaster? = nil
 
     /// Folder list, then every selectable folder in display order (Inbox first), then the
     /// previews of every folder in the same order. Previews come last because they cost a
@@ -80,9 +83,11 @@ struct FolderSyncer: Sendable {
 
         var upserts: [MessageSummary] = []
         var newHighest: UInt32?
+        var arrived: [MessageSummary] = []
         if newestUID > highest {
             let range = (highest + 1)...newestUID
-            upserts += try await sessions.withSession(account) { try await $0.fetchSummaries(in: path, uids: range) }
+            arrived = try await sessions.withSession(account) { try await $0.fetchSummaries(in: path, uids: range) }
+            upserts += arrived
             newHighest = newestUID
         }
 
@@ -128,7 +133,17 @@ struct FolderSyncer: Sendable {
                 updatingFlags: flagUpdates, deletingUIDs: deleted, highestSyncedUID: newHighest
             )
         }
+        if let newMail, folder.folder.role == .inbox {
+            let fresh = Self.freshMail(among: arrived, wasMoved: store.wasRecentlyMoved(messageID:))
+            if !fresh.isEmpty { newMail.publish(fresh) }
+        }
         try await cacheUnseenBelowWindow(path: path, account: account, status: status, lowest: lowest)
+    }
+
+    /// The messages among those that arrived above the synced window that count as new mail:
+    /// unread, and not a message Macal itself just moved here.
+    static func freshMail(among arrived: [MessageSummary], wasMoved: (String?) -> Bool) -> [MessageSummary] {
+        arrived.filter { !$0.flags.contains(.seen) && !wasMoved($0.messageID) }
     }
 
     /// Previews fetched per folder per call at most; the rest follow on later syncs, so the

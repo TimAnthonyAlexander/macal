@@ -43,7 +43,7 @@ public enum MacalEnvironment {
         let imap = NIOIMAPSessionFactory()
         let sync = DefaultMailSyncEngine(
             accounts: accounts, credentials: provider, sessionFactory: imap, store: store,
-            networkConditions: NetworkPathMonitor()
+            networkConditions: NetworkPathMonitor(), idleSessions: imap
         )
         let library = GRDBMailLibrary(store: store, accounts: accounts, sessionPool: sync.sessionPool)
         let writeSessions = MailWriteSessionPool(sessionFactory: imap, credentials: provider)

@@ -114,6 +114,49 @@ struct SyncEngineTests {
         }
     }
 
+    @Test func newUnreadInboxMailIsReportedButNotOnFirstSync() async throws {
+        try await withHarness { h in
+            h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            h.server.addFolder(makeFolder(gmail.id, "Other"))
+            h.server.addMessages(gmail.id, "INBOX", count: 5)
+            var newMail = h.engine.newMail().makeAsyncIterator()
+            await h.engine.syncNow(accountID: gmail.id)
+
+            h.server.addMessages(gmail.id, "INBOX", count: 2)
+            h.server.addMessages(gmail.id, "INBOX", count: 1, flags: .seen)
+            h.server.addMessages(gmail.id, "Other", count: 3)
+            await h.engine.syncNow(accountID: gmail.id)
+
+            // The first batch is the second sync's: the first sync reported nothing.
+            let batch = try #require(await newMail.next())
+            #expect(batch.map(\.uid) == [6, 7])
+            #expect(batch.allSatisfy { $0.folderPath == "INBOX" })
+        }
+    }
+
+    @Test func freshMailSkipsReadAndMovedMessages() {
+        let unread = makeSummary(gmail.id, "INBOX", uid: 1)
+        let read = makeSummary(gmail.id, "INBOX", uid: 2, flags: .seen)
+        let moved = makeSummary(gmail.id, "INBOX", uid: 3)
+        let fresh = FolderSyncer.freshMail(among: [unread, read, moved]) { $0 == moved.messageID }
+        #expect(fresh == [unread])
+    }
+
+    @Test func movedMessageIsRememberedByMessageID() async throws {
+        try await withTemporaryStore { store in
+            let message = makeSummary(gmail.id, "INBOX", uid: 1)
+            try await store.replaceFolders(accountID: gmail.id, with: [makeFolder(gmail.id, "INBOX", role: .inbox)])
+            _ = try await store.beginFolderSync(
+                accountID: gmail.id, path: "INBOX",
+                status: FolderStatus(uidValidity: 1, uidNext: 2, messageCount: 1, unseenCount: 1))
+            try await store.applySync(accountID: gmail.id, path: "INBOX", uidValidity: 1, upserting: [message])
+            #expect(!store.wasRecentlyMoved(messageID: message.messageID))
+            _ = try await store.beginRemoval(of: [message])
+            #expect(store.wasRecentlyMoved(messageID: message.messageID))
+            #expect(!store.wasRecentlyMoved(messageID: nil))
+        }
+    }
+
     @Test func unchangedFolderFetchesNoSummaries() async throws {
         try await withHarness { h in
             h.server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
@@ -484,6 +527,33 @@ struct SyncEngineTests {
             #expect(server.connectCount(gmail.id) == 1)
             await engine.stop()
             #expect(await engine.sessionPool.liveSessionCount == 0)
+        }
+    }
+
+    @Test func idleChangeSyncsTheInboxAndReportsNewMail() async throws {
+        try await withTemporaryStore { store in
+            let server = FakeIMAPServer()
+            let idle = FakeWriteServer()
+            server.addFolder(makeFolder(gmail.id, "INBOX", role: .inbox))
+            server.addMessages(gmail.id, "INBOX", count: 1)
+            let engine = DefaultMailSyncEngine(
+                accounts: InMemoryAccountRepository([gmail]),
+                credentials: DefaultCredentialProvider(store: InMemoryCredentialStore([gmail.id: .password("x")])),
+                sessionFactory: server, store: store, syncInterval: .seconds(3600), idleSessions: idle)
+            let library = GRDBMailLibrary(store: store, accounts: InMemoryAccountRepository([gmail]), sessionPool: engine.sessionPool)
+            let inboxID = makeFolder(gmail.id, "INBOX").id
+            var newMail = engine.newMail().makeAsyncIterator()
+            await engine.start()
+            _ = await firstValue(of: library.messages(folderID: inboxID, limit: 10)) { $0.count == 1 }
+            #expect(await waitUntil { idle.state.withLock { !$0.idledFolders.isEmpty } })
+
+            // No periodic sync for an hour: only the IDLE change can bring this message in.
+            server.addMessages(gmail.id, "INBOX", count: 1)
+            idle.state.withLock { $0.idleChanges = 1 }
+            let batch = await newMail.next()
+            #expect(batch?.map(\.uid) == [2])
+            #expect(idle.state.withLock { $0.idledFolders.allSatisfy { $0 == "INBOX" } })
+            await engine.stop()
         }
     }
 

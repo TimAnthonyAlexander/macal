@@ -32,6 +32,9 @@ final class FakeWriteServer: IMAPWriteSessionFactory {
         var nextAppendUID: UInt32 = 40
         /// What a Message-ID search finds, keyed by "<folder>|<message-id>".
         var searchResults: [String: [UInt32]] = [:]
+        /// How many IDLE calls report a change before IDLE waits quietly.
+        var idleChanges = 0
+        var idledFolders: [String] = []
     }
 
     let state = Mutex(State())
@@ -115,7 +118,22 @@ struct FakeWriteSession: IMAPWriteSession {
         throw IMAPError.commandFailed(command: "DELETE", message: "not in the fake")
     }
 
-    func idle(in folderPath: String, timeout: Duration) async throws -> Bool { false }
+    /// Returns true as soon as `idleChanges` is above zero (counting it down), like a server
+    /// reporting a change; false after the timeout. Records the folder in `idledFolders`.
+    func idle(in folderPath: String, timeout: Duration) async throws -> Bool {
+        server.state.withLock { $0.idledFolders.append(folderPath) }
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            let changed = server.state.withLock { state -> Bool in
+                guard state.idleChanges > 0 else { return false }
+                state.idleChanges -= 1
+                return true
+            }
+            if changed { return true }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return false
+    }
 }
 
 extension FakeWriteSession: IMAPDraftSession {

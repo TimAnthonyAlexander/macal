@@ -8,22 +8,30 @@ import Synchronization
 ///
 /// Accounts sync concurrently, each on its own session; work for one account (sync,
 /// `loadOlder`) runs one at a time. A `syncNow` while that account is already syncing joins
-/// the running sync. While started, every account syncs every `syncInterval`.
-public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
+/// the running sync. While started, every account syncs every `syncInterval`, and with an
+/// `idleSessions` factory each account's inbox is also watched with IDLE on a connection of
+/// its own, so new mail is synced within seconds.
+public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher, NewMailSource {
     /// Shared with `GRDBMailLibrary` so body downloads reuse the sync sessions.
     public nonisolated let sessionPool: MailSessionPool
 
     private let accounts: any AccountRepository
+    private let credentials: any CredentialProvider
     private let store: MailStore
     private let syncer: FolderSyncer
     private let syncInterval: Duration
     private let broadcaster = SyncStateBroadcaster()
+    private let newMailBroadcaster = NewMailBroadcaster()
     /// Downloads the window's bodies after each successful sync. Nil: bodies only on demand.
     private let prefetcher: BodyPrefetcher?
+    /// Opens the IDLE connections. Nil: no IDLE, new mail arrives with the periodic sync.
+    private let idleSessions: (any IMAPWriteSessionFactory)?
 
     private var isStarted = false
     private var knownAccounts: [UUID: MailAccount] = [:]
     private var periodicTasks: [UUID: Task<Void, Never>] = [:]
+    /// The inbox watcher per account (`watchInbox`).
+    private var watchTasks: [UUID: Task<Void, Never>] = [:]
     /// The running or queued sync per account, joined by concurrent sync requests.
     private var syncTasks: [UUID: Task<Void, Never>] = [:]
     /// The last queued unit of work per account; new work waits for it.
@@ -34,6 +42,8 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
     ///   - networkConditions: When given, the bodies of each folder's newest `pageSize`
     ///     messages are downloaded and indexed in the background after every sync, while
     ///     these conditions allow it. Nil downloads bodies only when a message is opened.
+    ///   - idleSessions: Opens one extra connection per account that waits in its inbox with
+    ///     IDLE and syncs the inbox when the server reports a change. Nil: no IDLE.
     public init(
         accounts: any AccountRepository,
         credentials: any CredentialProvider,
@@ -41,14 +51,19 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         store: MailStore,
         syncInterval: Duration = .seconds(120),
         pageSize: Int = 200,
-        networkConditions: (any NetworkConditions)? = nil
+        networkConditions: (any NetworkConditions)? = nil,
+        idleSessions: (any IMAPWriteSessionFactory)? = nil
     ) {
         self.accounts = accounts
+        self.credentials = credentials
         self.store = store
         self.syncInterval = syncInterval
+        self.idleSessions = idleSessions
         let pool = MailSessionPool(sessionFactory: sessionFactory, credentials: credentials)
         self.sessionPool = pool
-        self.syncer = FolderSyncer(store: store, sessions: pool, pageSize: pageSize)
+        var syncer = FolderSyncer(store: store, sessions: pool, pageSize: pageSize)
+        syncer.newMail = newMailBroadcaster
+        self.syncer = syncer
         self.prefetcher = networkConditions.map {
             BodyPrefetcher(store: store, sessions: pool, network: $0, perFolder: pageSize)
         }
@@ -72,6 +87,8 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         isStarted = false
         for task in periodicTasks.values { task.cancel() }
         periodicTasks.removeAll()
+        for task in watchTasks.values { task.cancel() }
+        watchTasks.removeAll()
         for task in syncTasks.values { task.cancel() }
         await prefetcher?.cancelAll()
         for task in Array(tails.values) { await task.value }
@@ -116,6 +133,12 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
 
     public nonisolated func states() -> AsyncStream<[UUID: AccountSyncState]> {
         broadcaster.stream()
+    }
+
+    // MARK: - NewMailSource
+
+    public nonisolated func newMail() -> AsyncStream<[MessageSummary]> {
+        newMailBroadcaster.stream()
     }
 
     // MARK: - MailFolderRefresher
@@ -166,6 +189,7 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
         for id in removed {
             knownAccounts[id] = nil
             periodicTasks.removeValue(forKey: id)?.cancel()
+            watchTasks.removeValue(forKey: id)?.cancel()
             syncTasks[id]?.cancel()
             await prefetcher?.cancel(accountID: id)
             if let tail = tails[id] { await tail.value }
@@ -194,9 +218,74 @@ public actor DefaultMailSyncEngine: MailSyncEngine, MailFolderRefresher {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.sync(id)
+                // After a sync the inbox is known; starts once.
+                await self.startWatching(id)
                 try? await Task.sleep(for: interval)
             }
         }
+    }
+
+    // MARK: - IDLE
+
+    /// IDLE is re-issued before this, well under the 29 minutes RFC 2177 allows.
+    static let idleTimeout = Duration.seconds(25 * 60)
+    /// Wait after a failed IDLE connection, doubling per failure up to `idleMaxRetryDelay`.
+    static let idleRetryDelay = Duration.seconds(30)
+    static let idleMaxRetryDelay = Duration.seconds(15 * 60)
+
+    private func startWatching(_ id: UUID) {
+        guard isStarted, let factory = idleSessions, watchTasks[id] == nil else { return }
+        watchTasks[id] = Task { [weak self] in
+            await self?.watchInbox(id, factory: factory)
+        }
+    }
+
+    /// Waits in the account's inbox with IDLE (NOOP polling on servers without it) and syncs
+    /// the inbox whenever the server reports a change. Until the first sync has stored the
+    /// folder list there is no inbox to watch; it looks again after `idleRetryDelay`.
+    private func watchInbox(_ id: UUID, factory: any IMAPWriteSessionFactory) async {
+        var session: (any IMAPWriteSession)?
+        var retryDelay = Self.idleRetryDelay
+        while !Task.isCancelled {
+            guard let account = knownAccounts[id] else { break }
+            let folders = (try? await store.storedFolders(accountID: id)) ?? []
+            guard let inbox = folders.first(where: { $0.folder.role == .inbox && $0.folder.isSelectable })?.folder.path
+            else {
+                try? await Task.sleep(for: Self.idleRetryDelay)
+                continue
+            }
+            do {
+                let current: any IMAPWriteSession
+                if let session {
+                    current = session
+                } else {
+                    let credential = try await credentials.validCredential(for: account)
+                    current = try await factory.connectForWriting(account: account, credential: credential)
+                    session = current
+                }
+                // A cancelled watcher logs out, which ends the IDLE that is waiting.
+                let start = ContinuousClock.now
+                let changed = try await withTaskCancellationHandler {
+                    try await current.idle(in: inbox, timeout: Self.idleTimeout)
+                } onCancel: {
+                    Task { await current.logout() }
+                }
+                retryDelay = Self.idleRetryDelay
+                if changed, !Task.isCancelled {
+                    await refreshFolders(accountID: id, paths: [inbox])
+                } else if ContinuousClock.now - start < .seconds(1) {
+                    // A server that ends IDLE right away must not turn this into a busy loop.
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            } catch {
+                if let session { await session.logout() }
+                session = nil
+                guard !Task.isCancelled else { break }
+                try? await Task.sleep(for: retryDelay)
+                retryDelay = min(retryDelay * 2, Self.idleMaxRetryDelay)
+            }
+        }
+        if let session { await session.logout() }
     }
 
     // MARK: - Sync
