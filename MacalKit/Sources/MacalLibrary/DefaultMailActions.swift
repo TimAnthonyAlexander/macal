@@ -36,24 +36,33 @@ enum ProviderQuirks {
 /// `perform` groups the messages by account and folder, changes the store first (flags
 /// change in place; moved and deleted rows leave their folder at once and show up in the
 /// destination after its sync, which starts right after the server change), then runs one
-/// server command per group. Groups of different accounts run concurrently. When a group
-/// fails, it and the account's groups after it are rolled back in the store, the other
-/// accounts finish, and the first error is thrown.
+/// server command per group. Groups of different accounts run concurrently. When the server
+/// refuses a group, it and the account's groups after it are rolled back in the store, the
+/// other accounts finish, and the first error is thrown. When the server cannot be reached,
+/// the groups stay applied and are retried in the background until it answers.
 public final class DefaultMailActions: MailActions {
     private let store: MailStore
     private let accounts: any AccountRepository
     private let writeSessions: MailWriteSessionPool
     private let refresher: (any MailFolderRefresher)?
+    private let retryDelay: Duration
+    private let maxRetryDelay: Duration
 
-    /// - Parameter refresher: Syncs affected folders after each action (pass the sync engine).
+    /// - Parameters:
+    ///   - refresher: Syncs affected folders after each action (pass the sync engine).
+    ///   - retryDelay: First wait before an action is sent again to an unreachable server.
+    ///   - maxRetryDelay: The wait doubles per attempt up to this.
     public init(
         store: MailStore, accounts: any AccountRepository, writeSessions: MailWriteSessionPool,
-        refresher: (any MailFolderRefresher)?
+        refresher: (any MailFolderRefresher)?,
+        retryDelay: Duration = .seconds(15), maxRetryDelay: Duration = .seconds(300)
     ) {
         self.store = store
         self.accounts = accounts
         self.writeSessions = writeSessions
         self.refresher = refresher
+        self.retryDelay = retryDelay
+        self.maxRetryDelay = maxRetryDelay
     }
 
     // MARK: - MailActions
@@ -260,9 +269,14 @@ public final class DefaultMailActions: MailActions {
 
     /// Runs an account's groups in order. Returns the first error, after rolling back the
     /// failed group and every group after it.
+    ///
+    /// When the server cannot be reached (connection refused, timed out or dropped), nothing
+    /// is rolled back: the groups stay applied in the store, hidden from sync, and are sent
+    /// again in the background until the server answers (`retryUntilReachable`). Rolling back
+    /// there brought deleted mail back whenever a server was briefly unreachable.
     private func run(_ groups: [StartedGroup], account: MailAccount) async -> (any Error)? {
         var failure: (any Error)?
-        for started in groups {
+        for (index, started) in groups.enumerated() {
             if failure != nil {
                 try? await finish(started, succeeded: false)
                 continue
@@ -271,10 +285,49 @@ public final class DefaultMailActions: MailActions {
                 try await execute(started, account: account)
                 try? await finish(started, succeeded: true)
             } catch {
+                if Self.isUnreachable(error) {
+                    let remaining = Array(groups[index...])
+                    Task { await self.retryUntilReachable(remaining, account: account, all: groups) }
+                    return nil
+                }
                 failure = error
                 try? await finish(started, succeeded: false)
             }
         }
+        refresh(groups, account: account)
+        return failure
+    }
+
+    /// Sends `groups` again after `retryDelay`, doubling up to `maxRetryDelay`, for as long as
+    /// the server stays unreachable. A refusal from the server rolls back the group and the
+    /// ones after it, as in `run`.
+    private func retryUntilReachable(_ groups: [StartedGroup], account: MailAccount, all: [StartedGroup]) async {
+        var remaining = groups[...]
+        var delay = retryDelay
+        while let started = remaining.first {
+            try? await Task.sleep(for: delay)
+            do {
+                try await execute(started, account: account)
+                try? await finish(started, succeeded: true)
+                remaining = remaining.dropFirst()
+                delay = retryDelay
+            } catch where Self.isUnreachable(error) {
+                delay = min(delay * 2, maxRetryDelay)
+            } catch {
+                for rest in remaining { try? await finish(rest, succeeded: false) }
+                break
+            }
+        }
+        refresh(all, account: account)
+    }
+
+    /// The server could not be reached or the connection died; the command may not have run.
+    static func isUnreachable(_ error: any Error) -> Bool {
+        guard !(error is CancellationError), !(error is MailActionError) else { return false }
+        return MailSessionPool.isConnectionFailure(error)
+    }
+
+    private func refresh(_ groups: [StartedGroup], account: MailAccount) {
         // Sync what changed (or may have changed, after a failure) so the store matches the
         // server: the sources for flags and unseen counts, the destinations for moved rows.
         var paths: [String] = []
@@ -286,7 +339,6 @@ public final class DefaultMailActions: MailActions {
             let accountID = account.id
             Task { await refresher.refreshFolders(accountID: accountID, paths: paths) }
         }
-        return failure
     }
 
     private func execute(_ started: StartedGroup, account: MailAccount) async throws {

@@ -48,7 +48,8 @@ struct MailActionsTests {
             let pool = MailWriteSessionPool(sessionFactory: server, credentials: DefaultCredentialProvider(store: credentials))
             let refresher = RecordingRefresher()
             let actions = DefaultMailActions(
-                store: store, accounts: InMemoryAccountRepository(accounts), writeSessions: pool, refresher: refresher)
+                store: store, accounts: InMemoryAccountRepository(accounts), writeSessions: pool, refresher: refresher,
+                retryDelay: .milliseconds(20), maxRetryDelay: .milliseconds(40))
             try await body(Harness(store: store, server: server, refresher: refresher, actions: actions))
         }
     }
@@ -130,7 +131,7 @@ struct MailActionsTests {
         try await withActions(accounts: [account], folders: plainFolders(account), summaries: messages) { h in
             try await h.store.setUnseenCount(2, accountID: account.id, path: "INBOX")
             try await h.store.storeRawBody(Data("three".utf8), for: messages[0])
-            h.server.setFailure { _, _ in IMAPError.connectionClosed("gone") }
+            h.server.setFailure { _, _ in IMAPError.commandFailed(command: "UID MOVE", message: "NO") }
 
             await #expect(throws: IMAPError.self) { try await h.actions.perform(.moveToJunk, on: messages) }
 
@@ -139,6 +140,53 @@ struct MailActionsTests {
             #expect(try await h.store.rawBody(for: messages[0]) == Data("three".utf8))
             #expect(try await h.store.unseenCount(account.id, "INBOX") == 2)
             #expect(h.store.pending.withLock { $0.isEmpty })
+        }
+    }
+
+    @Test func unreachableServerKeepsTheDeleteAndRetries() async throws {
+        let message = makeSummary(account.id, "INBOX", uid: 9)
+        try await withActions(accounts: [account], folders: plainFolders(account), summaries: [message]) { h in
+            let attempts = Mutex(0)
+            h.server.setFailure { _, _ in
+                attempts.withLock { count in
+                    count += 1
+                    return count <= 2 ? IMAPError.timeout("UID MOVE") : nil
+                }
+            }
+
+            try await h.actions.perform(.moveToTrash, on: [message])
+
+            // Gone at once, and a sync that still sees it on the server cannot bring it back.
+            #expect(try await h.store.messages(account.id, "INBOX").isEmpty)
+            let store = h.store
+            try await store.applySync(accountID: account.id, path: "INBOX", uidValidity: 1, upserting: [message])
+            #expect(try await store.messages(account.id, "INBOX").isEmpty)
+
+            #expect(await waitUntil { attempts.withLock { $0 } == 3 && store.pending.withLock { $0.isEmpty } })
+            #expect(h.server.calls().count == 3)
+            #expect(h.server.calls().allSatisfy { $0 == .move(uids: [9], from: "INBOX", to: "Trash") })
+            #expect(try await store.messages(account.id, "INBOX").isEmpty)
+            #expect(await waitUntil { h.refresher.paths(account.id) == ["INBOX", "Trash"] })
+        }
+    }
+
+    @Test func refusalAfterUnreachableRollsBack() async throws {
+        let message = makeSummary(account.id, "INBOX", uid: 9)
+        try await withActions(accounts: [account], folders: plainFolders(account), summaries: [message]) { h in
+            let attempts = Mutex(0)
+            h.server.setFailure { _, _ in
+                attempts.withLock { count -> (any Error)? in
+                    count += 1
+                    return count == 1
+                        ? IMAPError.connectionClosed("gone") : IMAPError.commandFailed(command: "UID MOVE", message: "NO")
+                }
+            }
+
+            try await h.actions.perform(.moveToTrash, on: [message])
+
+            let store = h.store
+            #expect(await waitUntil { store.pending.withLock { $0.isEmpty } })
+            #expect(try await store.messages(account.id, "INBOX") == [message])
         }
     }
 
