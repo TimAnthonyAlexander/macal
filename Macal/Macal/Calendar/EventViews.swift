@@ -22,6 +22,8 @@ struct CalendarActions {
     var drop: (_ event: CalendarEvent, _ timing: EventTiming, _ isCopy: Bool) -> Void = { _, _, _ in }
     /// The open event view saved the event; its identifier and start may have changed.
     var saved: (CalendarEvent) -> Void = { _ in }
+    /// A text field in the open event view gained or lost focus.
+    var editingText: (Bool) -> Void = { _ in }
     /// Changes each time an event view opens, so every opening starts fresh.
     var openID = 0
     /// The open event view focuses the title with its text selected (a just-created event).
@@ -196,7 +198,8 @@ extension View {
                     event: opened,
                     selectsTitle: actions.selectsTitle,
                     onSaved: actions.saved,
-                    onClose: { isOpen.wrappedValue = false }
+                    onClose: { isOpen.wrappedValue = false },
+                    onEditingText: actions.editingText
                 )
                 .id(actions.openID)
             }

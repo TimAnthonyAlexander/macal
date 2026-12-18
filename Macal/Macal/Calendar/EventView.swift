@@ -14,6 +14,8 @@ struct EventView: View {
     /// The event was saved; its identifier and start may have changed.
     var onSaved: (CalendarEvent) -> Void = { _ in }
     var onClose: () -> Void = {}
+    /// A text field gained or lost focus, so the calendar's ⌘-arrow shortcuts can step aside.
+    var onEditingText: (Bool) -> Void = { _ in }
 
     @Environment(AppModel.self) private var model
 
@@ -68,7 +70,10 @@ struct EventView: View {
             }
         }
         .onChange(of: event) { _, new in adopt(new) }
-        .onChange(of: focus) { commitTexts() }
+        .onChange(of: focus) {
+            commitTexts()
+            onEditingText(focus != nil)
+        }
         .onExitCommand {
             if pendingSpans != nil || confirmsDelete {
                 revert()
@@ -76,7 +81,10 @@ struct EventView: View {
                 onClose()
             }
         }
-        .onDisappear { commitTexts() }
+        .onDisappear {
+            commitTexts()
+            onEditingText(false)
+        }
         .task(id: details?.needsAnswer == true ? details?.externalID : nil) { await findInvitation() }
     }
 

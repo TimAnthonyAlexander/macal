@@ -31,6 +31,8 @@ struct CalendarRootView: View {
     @State private var openID = 0
     /// The open event view selects its title (a just-created event).
     @State private var selectsTitle = false
+    /// A text field in the event view has focus: ⌘←/⌘→/⌘T belong to it, not to navigation.
+    @State private var isEditingText = false
     /// A just-created event to select and open once the grid has reloaded with it.
     @State private var pendingOpen: String?
     /// A dragged event whose view was showing, to open again at its new place after the reload.
@@ -305,6 +307,7 @@ struct CalendarRootView: View {
                 guard let current = selection else { return }
                 selection = CalendarSelection(pieceID: current.pieceID, event: event, day: current.day)
             },
+            editingText: { isEditingText = $0 },
             openID: openID,
             selectsTitle: selectsTitle
         )
@@ -467,14 +470,14 @@ struct CalendarRootView: View {
                 HStack(spacing: 0) {
                     Button("Previous", systemImage: "chevron.left") { step(-1) }
                         .labelStyle(.iconOnly)
-                        .keyboardShortcut(.leftArrow, modifiers: .command)
+                        .keyboardShortcut(navigationShortcut(.leftArrow))
                         .help("Previous")
                     Button("Today") { goToToday() }
-                        .keyboardShortcut("t", modifiers: .command)
+                        .keyboardShortcut(navigationShortcut("t"))
                         .help("Go to Today")
                     Button("Next", systemImage: "chevron.right") { step(1) }
                         .labelStyle(.iconOnly)
-                        .keyboardShortcut(.rightArrow, modifiers: .command)
+                        .keyboardShortcut(navigationShortcut(.rightArrow))
                         .help("Next")
                 }
                 .buttonStyle(.glass)
@@ -489,6 +492,10 @@ struct CalendarRootView: View {
             }
         }
         .controlSize(.large)
+    }
+
+    private func navigationShortcut(_ key: KeyEquivalent) -> KeyboardShortcut? {
+        isEditingText ? nil : KeyboardShortcut(key, modifiers: .command)
     }
 
     /// ⌥⌘1/⌥⌘2/⌥⌘3 for day, week and month. The segmented picker can't carry shortcuts itself.
